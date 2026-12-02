@@ -141,7 +141,7 @@ impl VirtualMouse {
         }
 
         events.push(make_event(EV_SYN, SYN_REPORT, 0));
-        self.handle.write(&events).context("write pointer events")?;
+        super::write_events(&self.handle, &events).context("write pointer events")?;
         self.last_button_mask = button_mask;
         Ok(())
     }

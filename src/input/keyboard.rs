@@ -53,7 +53,7 @@ impl VirtualKeyboard {
             make_event(EV_KEY, code, if down { 1 } else { 0 }),
             make_event(EV_SYN, SYN_REPORT, 0),
         ];
-        self.handle.write(&events).context("write key events")?;
+        super::write_events(&self.handle, &events).context("write key events")?;
         Ok(())
     }
 }
