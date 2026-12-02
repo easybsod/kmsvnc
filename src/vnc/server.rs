@@ -395,14 +395,16 @@ pub async fn handle_client(
 
     let writer_loop = async {
         loop {
-            let incremental = match update_req_rx.recv().await {
+            let mut incremental = match update_req_rx.recv().await {
                 Some(v) => v,
                 None => return Ok::<(), anyhow::Error>(()),
             };
 
             if incremental || prev_sent.is_none() {
                 // Always wait for a fresh capture on the first request.
-                frame_rx.borrow_and_update();
+                if prev_sent.is_none() {
+                    frame_rx.borrow_and_update();
+                }
                 // Wait for a new frame from the capture loop
                 if frame_rx.changed().await.is_err() {
                     return Ok(());
@@ -410,7 +412,9 @@ pub async fn handle_client(
             }
 
             // Drain queued requests (coalesce)
-            while update_req_rx.try_recv().is_ok() {}
+            while let Ok(next) = update_req_rx.try_recv() {
+                incremental &= next; // A full refresh must not be lost.
+            }
 
             let frame = frame_rx.borrow_and_update().clone();
 

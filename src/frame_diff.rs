@@ -71,3 +71,35 @@ fn is_tile_dirty(
     }
     false
 }
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn independent_clients_do_not_lose_dirty_tiles() {
+        let before = vec![0; 128 * 64 * 4];
+        let mut after = before.clone();
+        after[64 * 4] = 255;
+        for _ in 0..2 {
+            let rects = compute_dirty_rects(Some(&before), &after, 128, 64);
+            assert_eq!(rects.len(), 1);
+            assert_eq!((rects[0].x, rects[0].y), (64, 0));
+            assert_eq!(rects[0].data[0], 255);
+        }
+        assert!(compute_dirty_rects(Some(&after), &after, 128, 64).is_empty());
+    }
+
+    #[test]
+    fn supports_4k_and_partial_edge_tiles() {
+        let (w, h) = (3840, 2160);
+        let before = vec![0; (w * h * 4) as usize];
+        let mut after = before.clone();
+        *after.last_mut().unwrap() = 255;
+        let rects = compute_dirty_rects(Some(&before), &after, w, h);
+        assert_eq!(rects.len(), 1);
+        assert_eq!((rects[0].x, rects[0].y, rects[0].width, rects[0].height), (3776, 2112, 64, 48));
+        assert_eq!(*rects[0].data.last().unwrap(), 255);
+    }
+}

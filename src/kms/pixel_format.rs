@@ -78,6 +78,18 @@ mod intel_x_tiled_tests {
     }
 
     #[test]
+    fn xr30_partial_last_tile_band() {
+        let (w, h, pitch) = (1400usize, 900usize, 5632usize);
+        let mut buf = vec![0; h.div_ceil(8) * 8 * pitch];
+        let (x, y) = (w - 1, h - 1);
+        let offset = (y / 8) * pitch * 8 + (y % 8) * 512 + (x * 4 / 512) * 4096 + x * 4 % 512;
+        buf[offset..offset+4].copy_from_slice(&0x3ffu32.to_le_bytes());
+        let out = convert_intel_x_tiled(&buf, w as u32, h as u32, pitch as u32, DrmFourcc::Xrgb2101010).unwrap();
+        assert_eq!(&out[out.len()-4..], &[255, 0, 0, 255]);
+        assert!(convert_intel_x_tiled(&buf[..h*pitch], w as u32, h as u32, pitch as u32, DrmFourcc::Xrgb2101010).is_err());
+    }
+
+    #[test]
     fn xr30_rejects_invalid_tiling_pitch() {
         assert!(convert_intel_x_tiled(&[], 120, 8, 480, DrmFourcc::Xrgb2101010).is_err());
     }
