@@ -36,6 +36,28 @@ required by this project. The Intel-specific headless display setup is not
 part of the public distribution. An active, readable display is required;
 this program does not create a virtual monitor or force an EDID.
 
+## Prebuilt release archives
+
+Downstream version tags (for example, `v0.2.10-downstream.1`) trigger a
+GitHub Actions release build. When all four target builds succeed, a
+prerelease provides archives for Linux x86_64, AArch64, ARMv7 hard-float
+and RISC-V 64-bit, together with `SHA256SUMS`. Each archive contains the
+executable and MIT license. Cross-compilation does not establish runtime
+compatibility; check your architecture and glibc version.
+
+Download the appropriate archive and `SHA256SUMS` from the repository's
+Releases page. For example, on an x86_64 machine:
+
+```sh
+sha256sum --ignore-missing -c SHA256SUMS
+tar -xzf kmsvnc-x86_64-unknown-linux-gnu.tar.gz
+./kmsvnc --help
+sudo install -m 0755 kmsvnc /usr/local/bin/kmsvnc
+```
+
+Only install an archive after its checksum passes. If no compatible
+release is available, build from source as described below.
+
 ## Build from source
 
 Requirements:

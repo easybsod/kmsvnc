@@ -1,0 +1,84 @@
+name: Downstream release
+
+on:
+  push:
+    tags: ['v*-downstream.*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - x86_64-unknown-linux-gnu
+          - aarch64-unknown-linux-gnu
+          - armv7-unknown-linux-gnueabihf
+          - riscv64gc-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Locked unit tests
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: cargo test --locked
+      - name: Install cross
+        if: matrix.target != 'x86_64-unknown-linux-gnu'
+        uses: taiki-e/install-action@cross
+      - name: Native release build
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: cargo build --release --locked --target "${{ matrix.target }}"
+      - name: Cross release build
+        if: matrix.target != 'x86_64-unknown-linux-gnu'
+        run: cross build --release --locked --target "${{ matrix.target }}"
+      - name: Package executable and license
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -eu
+          mkdir -p dist package
+          install -m 0755 "target/$TARGET/release/kmsvnc" package/kmsvnc
+          cp LICENSE package/LICENSE
+          tar -C package -czf "dist/kmsvnc-$TARGET.tar.gz" kmsvnc LICENSE
+          file package/kmsvnc
+          if [ "$TARGET" = x86_64-unknown-linux-gnu ]; then
+            package/kmsvnc --help
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kmsvnc-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: kmsvnc-*
+          path: dist
+          merge-multiple: true
+      - name: Generate checksums
+        run: |
+          set -eu
+          cd dist
+          for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu armv7-unknown-linux-gnueabihf riscv64gc-unknown-linux-gnu; do
+            test -s "kmsvnc-$target.tar.gz"
+          done
+          sha256sum kmsvnc-*.tar.gz > SHA256SUMS
+      - name: Publish prerelease
+        uses: softprops/action-gh-release@v2
+        with:
+          prerelease: true
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/kmsvnc-*.tar.gz
+            dist/SHA256SUMS
