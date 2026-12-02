@@ -1,92 +1,245 @@
 # kmsvnc — downstream edition
 
-A lightweight Linux VNC server that captures an active KMS/DRM framebuffer
-and forwards keyboard and pointer input through uinput, without depending
-on an X11 or Wayland screen-sharing API.
+A lightweight, lossless-capable VNC server for Linux. It captures the active
+KMS/DRM scanout directly and injects keyboard and pointer events through
+uinput, without relying on an X11 or Wayland screen-sharing API.
 
 This is an independent MIT-licensed downstream of
 [signal-slot/kmsvnc](https://github.com/signal-slot/kmsvnc), based on upstream
-v0.2.10 plus commit `e2bd05c8f0422357782ee4a0f069946ae11d3012`.
-It is not an official upstream release.
+v0.2.10 plus commit
+[`e2bd05c`](https://github.com/signal-slot/kmsvnc/commit/e2bd05c8f0422357782ee4a0f069946ae11d3012).
+It is not an official upstream release. The focus is desktop input,
+lossless compression, reliable DRM capture and high-resolution operation.
 
-## Features
+## What has changed compared with upstream?
 
-- DRM PRIME/mmap capture, dumb-buffer and fbdev fallbacks where supported.
-- DRM master release for coexistence with desktop compositors.
-- Absolute pointer, keyboard and wheel input; capture-only mode.
-- Linear XRGB8888, ARGB8888, XBGR8888, ABGR8888 and RGB565;
-  Intel X-tiled XR30 support for the tested layout.
-- DMA-BUF identity-based bounded mapping cache and transient GEM handle cleanup.
-- Independent per-client 64×64 dirty-tile tracking; capture suspended when idle.
-- Lossless ZRLE (fixed DEFLATE level 3 by default) and RAW fallback.
-- RFB pixel-format negotiation and optional legacy VNC authentication.
-- Automatic restart via a supervisor when the active display size changes.
+The following changes are maintained in this downstream patch stack.
+The original KMS capture, DRM/PRIME and fbdev fallbacks, RFB protocol,
+pixel-format negotiation and optional VNC authentication remain available.
 
-## Build and run
+| Area | Downstream customization |
+| --- | --- |
+| Pointer | Replaces multitouch emulation with a USB-tablet-style absolute uinput pointer. RFB coordinates map to desktop coordinates; left, middle and right buttons and vertical/horizontal wheel events are supported. |
+| Keyboard | Expands advertised Linux key capabilities for right-side modifiers, Super/Meta, keypad, navigation and editing keys; writes complete uinput event buffers for keyboard and pointer. |
+| DRM compatibility | Retains upstream DRM master release, adds diagnostics, and supports the tested Intel X-tiled XR30 (XRGB2101010) layout with 10-bit to 8-bit conversion and correctly aligned partial tile bands. |
+| Framebuffer lifetime | Uses a bounded four-entry mmap cache keyed by retained DMA-BUF identity and layout, closes transient GETFB/GETFB2 GEM handles, and unmaps evicted buffers. Unsupported layouts are rejected instead of guessed. |
+| CRTC transitions | Reads the current scanout rather than falling back to the startup framebuffer; checks the framebuffer ID before/after copying and retries up to three times if it changes. A transient failure retains the last good frame. |
+| Resolution changes | Detects DRM mode-size changes and exits with status 75 so a supervisor can restart the server and renegotiate dimensions; the virtual pointer is recreated for the new size. |
+| Independent clients | Each connection keeps its own previous framebuffer for 64×64 dirty-tile comparisons. One client's update does not consume another's changes. A queued full refresh is not discarded during request coalescing. |
+| Idle capture | Suspends periodic capture when there are no clients. The first update after reconnect waits for a fresh capture; initial probing still occurs at startup. |
+| ZRLE | Adds RFB encoding 16 with lossless solid, packed-palette and raw CPIXEL tiles, a persistent zlib stream per connection and a configurable fixed compression level. Clients without ZRLE receive RAW. |
+| Capture-only mode | Adds `--no-input` to disable virtual input device creation and injection. |
+| Safer default | Binds to `127.0.0.1` instead of all interfaces; includes a generic loopback-only systemd example. |
 
-Build this downstream from its source checkout, not the upstream crates.io
-package. See [BUILDING.md](BUILDING.md).
+No proprietary GPU driver modifications or compositor-specific patches are
+required by this project. The Intel-specific headless display setup is not
+part of the public distribution. An active, readable display is required;
+this program does not create a virtual monitor or force an EDID.
+
+## Build from source
+
+Requirements:
+
+- Linux with a suitable KMS/DRM primary card or fbdev device.
+- A recent stable Rust and Cargo toolchain, and a native linker.
+- Appropriate DRM access at runtime; privileged framebuffer queries may
+  require `CAP_SYS_ADMIN`. Input injection also requires access to `/dev/uinput`.
+
+Install Rust using [rustup](https://rustup.rs/) or your distribution's packages.
+For a source checkout of this repository:
 
 ```sh
+cargo test --locked
 cargo build --release --locked
-sudo ./target/release/kmsvnc --listen 127.0.0.1
+./target/release/kmsvnc --help
 ```
 
-Connect a VNC viewer to `127.0.0.1:5900`. For remote use, create an SSH tunnel
-from the client machine:
+The output executable is `target/release/kmsvnc`. The build and unit tests
+do not require an active GPU. Optionally install the binary system-wide:
 
 ```sh
-ssh -N -L 5900:127.0.0.1:5900 user@linux-host
+sudo install -m 0755 target/release/kmsvnc /usr/local/bin/kmsvnc
 ```
 
-Choose a local port other than 5900 if it is already in use.
-To select a GPU explicitly, pass `--device /dev/dri/by-path/<your-card-link>`.
-Find your actual device with `ls -l /dev/dri/by-path`.
-For persistent deployment, see [deploy/README.md](deploy/README.md).
+Do not use `cargo install kmsvnc` to obtain this downstream: that name
+refers to the upstream crates.io package. This checkout is not published
+to crates.io. A source checkout can also be installed with
+`cargo install --path . --locked`.
 
-## Options
+See [BUILDING.md](BUILDING.md) for additional development checks.
+
+## Usage
+
+### 1. Local desktop capture
+
+From the source checkout (or use the installed executable):
+
+```sh
+sudo ./target/release/kmsvnc
+```
+
+Connect a VNC viewer to `127.0.0.1:5900` on the same machine.
+The server defaults to loopback, 30 FPS maximum and ZRLE level 3.
+On a machine that supports it, the server can capture an active
+X11 or Wayland desktop, including accessible login/lock screens.
+
+### 2. Remote desktop over SSH
+
+Run the server as above. On the remote viewer machine:
+
+```sh
+ssh -N -L 5901:127.0.0.1:5900 user@linux-host.example
+```
+
+Replace `user@linux-host.example` with your own SSH login and host.
+Connect the VNC viewer to local TCP port 5901 (for TigerVNC, use
+`127.0.0.1::5901`). Keep the SSH session open.
+An authenticated, encrypted remote-desktop gateway is another option.
+
+### 3. Choose a GPU or framebuffer
+
+```sh
+ls -l /dev/dri/by-path
+ls -l /dev/dri/card*
+```
+
+By default kmsvnc probes DRM primary cards for an active output and
+falls back to fbdev when DRM detection fails. To choose a device explicitly:
+
+```sh
+sudo ./target/release/kmsvnc --device /dev/dri/card0 --fps 15
+```
+
+Replace `card0` with your actual primary card; preferably use its persistent
+`/dev/dri/by-path/` card symlink if available. Render-only nodes
+(`renderD*`) are not scanout devices. Alternatively, select a readable
+fbdev device with `--device /dev/fb0` where supported.
+
+### 4. Compression and performance
+
+```sh
+# Fixed lossless ZRLE, moderate CPU/bandwidth trade-off
+sudo ./target/release/kmsvnc --fps 15 --compression-level 3
+
+# Force RAW encoding for debugging or a fast trusted local connection
+sudo ./target/release/kmsvnc --compression-level=-1
+```
+
+| Compression level | Meaning |
+| --- | --- |
+| -1 | Always RAW (uncompressed RFB pixels) |
+| 0 | ZRLE tile encoding with DEFLATE level 0 |
+| 1–9 | Fixed ZRLE DEFLATE level; higher levels generally cost more CPU |
+| 3 (default) | Balanced starting point |
+
+ZRLE is used only when advertised by the viewer. It is lossless at the
+negotiated RFB pixel format; converting a 10-bit framebuffer to 8-bit
+channels or requesting a lower-depth pixel format can reduce precision.
+The compression level is fixed, not an adaptive bitrate policy.
+For large desktops, try 15 FPS before raising the capture rate.
+A 5120×2160 32-bit frame occupies 42.19 MiB before compression; dynamic
+content may cost substantially more CPU and bandwidth than a static desktop.
+
+### 5. Capture without remote input
+
+```sh
+sudo ./target/release/kmsvnc --no-input --port 5901
+```
+
+This prevents uinput device creation and input injection. It still exposes
+the captured screen to connected viewers and requires secure access control.
+
+### 6. Run as a systemd service
+
+After building, review the example unit before installing it:
+
+```sh
+sudo install -m 0755 target/release/kmsvnc /usr/local/bin/kmsvnc
+sudo install -m 0644 deploy/kmsvnc.service /etc/systemd/system/kmsvnc.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now kmsvnc.service
+systemctl status kmsvnc.service
+```
+
+The example binds to loopback and restarts on failure, including the
+intentional exit when a display mode-size change is detected. The viewer
+must reconnect to negotiate the new framebuffer dimensions.
+See [deploy/README.md](deploy/README.md) for device selection, service
+overrides and removal. Keep machine-specific settings outside the repository.
+
+## Command-line options
 
 | Option | Default | Purpose |
 | --- | --- | --- |
-| `--device <path>` | auto | DRM primary card or fbdev device |
-| `--port <port>` | 5900 | TCP port |
-| `--listen <address>` | 127.0.0.1 | Bind address |
-| `--fps <fps>` | 30 | Maximum target capture rate |
-| `--compression-level <level>` | 3 | ZRLE level 0–9; -1 forces RAW |
-| `--no-input` | off | Do not create or inject uinput devices |
-| `--password <password>` | none | Legacy VNC DES authentication |
+| `-d, --device <path>` | auto | DRM primary card or fbdev device |
+| `-p, --port <port>` | 5900 | TCP listening port |
+| `-f, --fps <fps>` | 30 | Maximum target capture rate; actual FPS may be lower |
+| `-l, --listen <address>` | 127.0.0.1 | Listening address |
+| `--compression-level <level>` | 3 | Fixed ZRLE level 0–9; -1 forces RAW |
+| `--no-input` | off | Capture only, without uinput injection |
+| `--password <password>` | none | Optional legacy VNC DES authentication |
+| `-h, --help` | — | Show CLI help |
 
-Level 0 still uses ZRLE tile encoding without DEFLATE compression; a client
-that does not advertise ZRLE receives RAW. Run `--help` for the full CLI.
-Set `RUST_LOG=debug` for troubleshooting.
+For diagnostic logging:
 
-## Security and limitations
+```sh
+sudo env RUST_LOG=debug ./target/release/kmsvnc --no-input
+journalctl -u kmsvnc.service -b
+```
 
-**Do not expose an unauthenticated or unencrypted RFB port to untrusted
-networks.** This downstream defaults to loopback. See [SECURITY.md](SECURITY.md).
+Debug logs can include device paths, connection endpoints and other
+environment details. Redact private information before sharing logs.
 
-- Captures an active scanout, including the login/lock screen where accessible;
-  it does not create a virtual display by itself.
-- Uses the first active output of the selected device.
-- DRM capture depends on hardware, driver, privileges, and framebuffer layout.
-  Unsupported modifiers are rejected; not all GPUs or desktop configurations work.
-- Resolution changes currently require server restart and client reconnection.
-- Capture can skip frames during rapid page flips; no guaranteed frame rate.
-- No clipboard forwarding, TLS, or built-in user/account management.
-- Keyboard and pointer permissions allow control of the local desktop.
+## Security
 
-## Validation status
+**Do not expose unauthenticated or unencrypted RFB to untrusted networks.**
+The default is loopback-only. RFB security type 2 uses legacy DES
+challenge-response, considers only the first eight password bytes, and
+does not encrypt screen or input traffic. The password argument may also
+appear in process listings or service diagnostics.
 
-Locally exercised with Intel X-tiled XR30 (1400×900) and VirtIO linear
-XRGB8888 (up to 5120×2160 at a configured 15 FPS), including RAW/ZRLE and
-static incremental updates. The 5K test was a short loopback smoke test,
-not a sustained dynamic-motion benchmark. Other devices, multi-output
-arrangements and long-duration stress cases require further testing.
+Use an encrypted tunnel or gateway. Running as root or granting
+`CAP_SYS_ADMIN` and uinput access has significant security implications.
+This program captures the active desktop and can control it; it does not
+provide per-user authorization or session isolation.
+See [SECURITY.md](SECURITY.md).
+
+## Compatibility and validation
+
+| Configuration | Validation |
+| --- | --- |
+| Intel X-tiled XR30, 1400×900 | Previously exercised on an active display; unit tests cover pixel conversion and partial tile bands |
+| VirtIO GPU, linear XRGB8888, 5120×2160 | Short RFB 3.8 RAW/ZRLE full-frame smoke test at configured 15 FPS; static incremental updates tested with the same capture implementation |
+| Linux x86_64 | Locked release build and 13 unit tests passed during publication preparation |
+| Other GPUs, drivers and CPU architectures | Not comprehensively validated by this downstream |
+
+The 5K result is not a guaranteed frame rate or sustained dynamic-motion
+benchmark. Actual results depend on GPU/driver behavior, CPU, memory
+bandwidth, scene complexity, viewer and network.
+
+## Known limitations
+
+- Only the first active output of the selected device is captured.
+- Unsupported tiled/compressed/multiplane layouts are rejected. The tested
+  Intel X-tiling support is specifically for XR30, not arbitrary modifiers.
+- Rapid page flips can cause skipped captures. Retaining the previous
+  good frame mitigates transient disruptions but does not guarantee
+  tear-free capture or immediate recovery.
+- Resolution changes require server restart and viewer reconnection;
+  idle capture means a change may be detected only on the next connection.
+- Full-frame copying and per-client dirty comparisons still have CPU and
+  memory-bandwidth costs at high resolutions.
+- Clipboard forwarding, native TLS, and built-in account management
+  are not implemented. Multiple clients share the same desktop/input.
+- Long-duration dynamic 5K, multi-output, and broader hardware testing
+  remain future work.
 
 See [TROUBLESHOOTING.md](TROUBLESHOOTING.md) for common failures.
+For development, run locked tests and builds before submitting patches;
+keep machine-specific configuration, credentials and raw logs private.
 
 ## License and attribution
 
 [MIT](LICENSE). Original project and copyright: Tasuku Suzuki.
-Upstream history and copyright notice are retained. Downstream modifications
-are distributed under the same license.
+The upstream history and copyright notice are retained. Downstream
+modifications are distributed under the same license.
