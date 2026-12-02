@@ -1,69 +1,92 @@
-# kmsvnc
+# kmsvnc — downstream edition
 
-A lightweight VNC server for Linux that captures the screen directly from the KMS/DRM framebuffer and forwards input via virtual uinput devices. Works independently of any display server — it operates the same whether X11, Wayland, or nothing at all is running.
+A lightweight Linux VNC server that captures an active KMS/DRM framebuffer
+and forwards keyboard and pointer input through uinput, without depending
+on an X11 or Wayland screen-sharing API.
+
+This is an independent MIT-licensed downstream of
+[signal-slot/kmsvnc](https://github.com/signal-slot/kmsvnc), based on upstream
+v0.2.10 plus commit `e2bd05c8f0422357782ee4a0f069946ae11d3012`.
+It is not an official upstream release.
 
 ## Features
 
-- **KMS/DRM screen capture** — reads the GPU framebuffer directly and releases DRM master immediately so GDM/Mutter can own modesetting
-- **Dumb buffer fallback** — works with simpledrm, vkms, and other drivers that lack PRIME export
-- **Linux fbdev fallback** — captures from `/dev/fb*` when DRM is unavailable entirely
-- **Minimal RFB protocol** — standard VNC clients (TigerVNC, Remmina, KRDC, etc.) connect out of the box
-- **Virtual mouse input** — VNC absolute pointer coordinates, left/middle/right buttons, and wheel events are injected through a USB-tablet-style uinput pointer that libinput/Wayland recognizes as a normal pointer
-- **Virtual keyboard** — VNC key events are mapped from X11 keysyms to Linux input codes and exposed as a seat0 keyboard
-- **Lossless ZRLE compression** — preferred when the client advertises RFB encoding 16, fixed DEFLATE level 3 by default, with RAW fallback for clients that do not advertise it. Use `--compression-level 0` through `9` to choose a fixed ZRLE level, or `--compression-level -1` to always send RAW. Level 0 retains ZRLE tile encoding without DEFLATE compression.
-- **Incremental updates** — 64px tile-based dirty rectangle detection to reduce bandwidth
-- **Pixel format negotiation** — respects client `SetPixelFormat` requests (any bpp/endianness/shifts)
-- **Multiple DRM formats** — XRGB8888, ARGB8888, XBGR8888, ABGR8888, RGB565
-- **VNC authentication** — optional password-based authentication (RFB Security Type 2, DES challenge-response)
+- DRM PRIME/mmap capture, dumb-buffer and fbdev fallbacks where supported.
+- DRM master release for coexistence with desktop compositors.
+- Absolute pointer, keyboard and wheel input; capture-only mode.
+- Linear XRGB8888, ARGB8888, XBGR8888, ABGR8888 and RGB565;
+  Intel X-tiled XR30 support for the tested layout.
+- DMA-BUF identity-based bounded mapping cache and transient GEM handle cleanup.
+- Independent per-client 64×64 dirty-tile tracking; capture suspended when idle.
+- Lossless ZRLE (fixed DEFLATE level 3 by default) and RAW fallback.
+- RFB pixel-format negotiation and optional legacy VNC authentication.
+- Automatic restart via a supervisor when the active display size changes.
 
-## Installation
+## Build and run
 
-```bash
-cargo install kmsvnc
+Build this downstream from its source checkout, not the upstream crates.io
+package. See [BUILDING.md](BUILDING.md).
+
+```sh
+cargo build --release --locked
+sudo ./target/release/kmsvnc --listen 127.0.0.1
 ```
 
-To build from source, see [BUILDING.md](BUILDING.md).
+Connect a VNC viewer to `127.0.0.1:5900`. For remote use, create an SSH tunnel
+from the client machine:
 
-## Usage
-
-```bash
-# Run as root (simplest)
-sudo $(which kmsvnc)
-
-# Or grant capabilities
-sudo setcap cap_sys_admin+ep $(which kmsvnc)
-sudo usermod -aG input $USER  # for /dev/uinput access (re-login required)
-kmsvnc
+```sh
+ssh -N -L 5900:127.0.0.1:5900 user@linux-host
 ```
 
-Then connect any VNC client to `localhost:5900`.
+Choose a local port other than 5900 if it is already in use.
+To select a GPU explicitly, pass `--device /dev/dri/by-path/<your-card-link>`.
+Find your actual device with `ls -l /dev/dri/by-path`.
+For persistent deployment, see [deploy/README.md](deploy/README.md).
 
-### Options
+## Options
 
-```
---device <path>      Capture device path: /dev/dri/card*, /dev/fb* (default: auto-detect)
---port <port>        VNC listen port (default: 5900)
---fps <fps>          Capture frame rate (default: 30)
---listen <addr>      Listen address (default: 0.0.0.0)
---password <pass>    Require VNC password authentication (default: no auth)
-```
+| Option | Default | Purpose |
+| --- | --- | --- |
+| `--device <path>` | auto | DRM primary card or fbdev device |
+| `--port <port>` | 5900 | TCP port |
+| `--listen <address>` | 127.0.0.1 | Bind address |
+| `--fps <fps>` | 30 | Maximum target capture rate |
+| `--compression-level <level>` | 3 | ZRLE level 0–9; -1 forces RAW |
+| `--no-input` | off | Do not create or inject uinput devices |
+| `--password <password>` | none | Legacy VNC DES authentication |
 
-### Logging
+Level 0 still uses ZRLE tile encoding without DEFLATE compression; a client
+that does not advertise ZRLE receives RAW. Run `--help` for the full CLI.
+Set `RUST_LOG=debug` for troubleshooting.
 
-Control log verbosity with the `RUST_LOG` environment variable:
+## Security and limitations
 
-```bash
-RUST_LOG=info sudo $(which kmsvnc)    # default useful output
-RUST_LOG=debug sudo $(which kmsvnc)   # detailed diagnostics
-```
+**Do not expose an unauthenticated or unencrypted RFB port to untrusted
+networks.** This downstream defaults to loopback. See [SECURITY.md](SECURITY.md).
 
-## Limitations
+- Captures an active scanout, including the login/lock screen where accessible;
+  it does not create a virtual display by itself.
+- Uses the first active output of the selected device.
+- DRM capture depends on hardware, driver, privileges, and framebuffer layout.
+  Unsupported modifiers are rejected; not all GPUs or desktop configurations work.
+- Resolution changes currently require server restart and client reconnection.
+- Capture can skip frames during rapid page flips; no guaranteed frame rate.
+- No clipboard forwarding, TLS, or built-in user/account management.
+- Keyboard and pointer permissions allow control of the local desktop.
 
-- Raw encoding only (no compression — best used on LAN)
-- No encryption (VNC authentication uses DES challenge-response but traffic is unencrypted — use SSH tunneling for security)
-- Uses the first connected display output
-- Clipboard forwarding not implemented
+## Validation status
 
-## Troubleshooting
+Locally exercised with Intel X-tiled XR30 (1400×900) and VirtIO linear
+XRGB8888 (up to 5120×2160 at a configured 15 FPS), including RAW/ZRLE and
+static incremental updates. The 5K test was a short loopback smoke test,
+not a sustained dynamic-motion benchmark. Other devices, multi-output
+arrangements and long-duration stress cases require further testing.
 
-See [TROUBLESHOOTING.md](TROUBLESHOOTING.md).
+See [TROUBLESHOOTING.md](TROUBLESHOOTING.md) for common failures.
+
+## License and attribution
+
+[MIT](LICENSE). Original project and copyright: Tasuku Suzuki.
+Upstream history and copyright notice are retained. Downstream modifications
+are distributed under the same license.

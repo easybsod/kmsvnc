@@ -19,7 +19,7 @@ pub struct Config {
     pub fps: u32,
 
     /// VNC listen address
-    #[arg(short, long, default_value = "0.0.0.0")]
+    #[arg(short, long, default_value = "127.0.0.1")]
     pub listen: String,
 
     /// ZRLE compression level (0-9); -1 disables ZRLE and uses RAW.
@@ -38,6 +38,15 @@ pub struct Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listen_defaults_to_loopback() {
+        assert_eq!(Config::try_parse_from(["kmsvnc"]).unwrap().listen, "127.0.0.1");
+        assert_eq!(
+            Config::try_parse_from(["kmsvnc", "--listen", "0.0.0.0"]).unwrap().listen,
+            "0.0.0.0"
+        );
+    }
 
     #[test]
     fn compression_level_defaults_and_valid_values() {

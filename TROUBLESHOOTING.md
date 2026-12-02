@@ -5,7 +5,7 @@
 `sudo` uses a restricted `secure_path` that typically doesn't include `~/.cargo/bin`. Use `$(which kmsvnc)` to resolve the full path before passing it to sudo:
 
 ```bash
-sudo $(which kmsvnc)
+sudo "$(command -v kmsvnc)" --listen 127.0.0.1
 ```
 
 ## "No DRI card with active outputs found"
@@ -55,7 +55,7 @@ Some DRM drivers (e.g., `simpledrm`, `vkms`) don't support PRIME fd export. kmsv
 If DRM is unavailable (no `/dev/dri/card*` devices, or no GPU driver loaded), kmsvnc falls back to the Linux framebuffer device (`/dev/fb0`). You can also force fbdev explicitly:
 
 ```bash
-sudo kmsvnc --device /dev/fb0
+sudo kmsvnc --device /dev/fb0 --listen 127.0.0.1
 ```
 
 Note: fbdev does not require `CAP_SYS_ADMIN`, but the device file must be readable.
@@ -65,9 +65,26 @@ Note: fbdev does not require `CAP_SYS_ADMIN`, but the device file must be readab
 Another process is using port 5900. Either stop it or use a different port:
 
 ```bash
-kmsvnc --port 5901
+kmsvnc --port 5901 --listen 127.0.0.1
 ```
 
 ## Wrong colors in VNC viewer
 
 Run with `RUST_LOG=info` and check the "Client SetPixelFormat" log line. The server should convert pixels to the client's requested format automatically. If colors are still wrong, the DRM framebuffer may be in an unsupported format — check the `FB2: format=...` debug log.
+
+## Resolution changes and transient page flips
+
+A DRM mode-size change causes the current process to exit with status 75.
+A supervisor such as the example systemd unit restarts it; reconnect the VNC
+client to negotiate the new size. With no clients, capture is suspended, so
+mode changes may only be detected on the next connection. A transient page
+flip race keeps the previous good frame instead of sending a startup image.
+Repeated capture failures warrant investigation.
+
+## Network access
+
+The downstream default is loopback-only. For remote access use SSH port
+forwarding or an authenticated, encrypted gateway. RFB authentication is
+legacy DES challenge-response (only the first eight password bytes matter);
+it does not encrypt the session. Do not expose the service directly to the
+Internet. Treat CAP_SYS_ADMIN, uinput access, and root as highly privileged.
