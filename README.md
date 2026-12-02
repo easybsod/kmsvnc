@@ -10,6 +10,7 @@ A lightweight VNC server for Linux that captures the screen directly from the KM
 - **Minimal RFB protocol** — standard VNC clients (TigerVNC, Remmina, KRDC, etc.) connect out of the box
 - **Virtual mouse input** — VNC absolute pointer coordinates, left/middle/right buttons, and wheel events are injected through a USB-tablet-style uinput pointer that libinput/Wayland recognizes as a normal pointer
 - **Virtual keyboard** — VNC key events are mapped from X11 keysyms to Linux input codes and exposed as a seat0 keyboard
+- **Lossless ZRLE compression** — preferred when the client advertises RFB encoding 16, fixed DEFLATE level 3, with RAW fallback for clients that do not advertise it. Pass `--no-zrle` to always send RAW.
 - **Incremental updates** — 64px tile-based dirty rectangle detection to reduce bandwidth
 - **Pixel format negotiation** — respects client `SetPixelFormat` requests (any bpp/endianness/shifts)
 - **Multiple DRM formats** — XRGB8888, ARGB8888, XBGR8888, ABGR8888, RGB565

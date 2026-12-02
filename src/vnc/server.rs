@@ -9,6 +9,7 @@ use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 
 use crate::frame_diff;
+use super::zrle;
 
 /// Input event forwarded from VNC client to the input subsystem.
 #[derive(Debug, Clone)]
@@ -32,6 +33,7 @@ pub struct Rect {
 #[derive(Clone, Debug)]
 struct ClientPixelFormat {
     bpp: u8,
+    depth: u8,
     big_endian: bool,
     red_max: u16,
     green_max: u16,
@@ -46,6 +48,7 @@ impl ClientPixelFormat {
     fn server_default() -> Self {
         Self {
             bpp: 32,
+            depth: 24,
             big_endian: false,
             red_max: 255,
             green_max: 255,
@@ -59,7 +62,7 @@ impl ClientPixelFormat {
     fn from_bytes(buf: &[u8]) -> Self {
         Self {
             bpp: buf[0],
-            // buf[1] = depth, buf[3] = true-colour (we assume true-colour)
+            depth: buf[1],
             big_endian: buf[2] != 0,
             red_max: u16::from_be_bytes([buf[4], buf[5]]),
             green_max: u16::from_be_bytes([buf[6], buf[7]]),
@@ -68,6 +71,38 @@ impl ClientPixelFormat {
             green_shift: buf[11],
             blue_shift: buf[12],
         }
+    }
+
+    fn valid(&self) -> bool {
+        if !matches!(self.bpp, 8 | 16 | 32) || self.depth == 0 || self.depth > self.bpp {
+            return false;
+        }
+        let mut used = 0u64;
+        for (max, shift) in [(self.red_max, self.red_shift), (self.green_max, self.green_shift), (self.blue_max, self.blue_shift)] {
+            if max == 0 || !(u32::from(max) + 1).is_power_of_two() || shift >= self.bpp {
+                return false;
+            }
+            let mask = u64::from(max) << shift;
+            if mask >= (1u64 << self.bpp) || mask & used != 0 { return false; }
+            used |= mask;
+        }
+        used.count_ones() <= u32::from(self.depth)
+    }
+
+    fn cpixel(&self) -> std::ops::Range<usize> {
+        let bpp = usize::from(self.bpp / 8);
+        if self.bpp == 32 && self.depth <= 24 {
+            let mask = (u32::from(self.red_max) << self.red_shift)
+                | (u32::from(self.green_max) << self.green_shift)
+                | (u32::from(self.blue_max) << self.blue_shift);
+            if mask & 0xff000000 == 0 {
+                return if self.big_endian { 1..4 } else { 0..3 };
+            }
+            if mask & 0x000000ff == 0 {
+                return if self.big_endian { 0..3 } else { 1..4 };
+            }
+        }
+        0..bpp
     }
 
     fn matches_server_default(&self) -> bool {
@@ -213,6 +248,7 @@ pub async fn handle_client(
     mut frame_rx: watch::Receiver<Arc<Vec<u8>>>,
     input_tx: mpsc::Sender<InputEvent>,
     password: Option<&str>,
+    allow_zrle: bool,
 ) -> Result<()> {
     // === RFB Handshake ===
 
@@ -379,9 +415,10 @@ pub async fn handle_client(
     let (reader, mut writer) = stream.into_split();
     let (update_req_tx, mut update_req_rx) = mpsc::channel::<bool>(4);
     let (pf_tx, pf_rx) = watch::channel(ClientPixelFormat::server_default());
+    let (zrle_tx, zrle_rx) = watch::channel(false);
 
     let mut reader_handle = tokio::spawn(async move {
-        let r = read_client_messages(reader, update_req_tx, input_tx, pf_tx).await;
+        let r = read_client_messages(reader, update_req_tx, input_tx, pf_tx, zrle_tx).await;
         if let Err(e) = &r {
             tracing::debug!("Client reader ended: {e}");
         }
@@ -390,6 +427,7 @@ pub async fn handle_client(
 
     // Writer: each client tracks its own prev-sent buffer for diffing
     let mut prev_sent: Option<Arc<Vec<u8>>> = None;
+    let mut encoder = None; // Lazily allocated, retained until disconnect.
     let w32 = width as u32;
     let h32 = height as u32;
 
@@ -436,6 +474,7 @@ pub async fn handle_client(
             // Get current client pixel format
             let pf = pf_rx.borrow().clone();
             let need_convert = !pf.matches_server_default();
+            let use_zrle = allow_zrle && *zrle_rx.borrow();
 
             // Build FramebufferUpdate
             let num_rects = rects.len() as u16;
@@ -451,20 +490,30 @@ pub async fn handle_client(
                 rhdr[2..4].copy_from_slice(&rect.y.to_be_bytes());
                 rhdr[4..6].copy_from_slice(&rect.width.to_be_bytes());
                 rhdr[6..8].copy_from_slice(&rect.height.to_be_bytes());
-                rhdr[8..12].copy_from_slice(&0i32.to_be_bytes()); // Raw encoding
+                let encoding = if use_zrle { zrle::ENCODING } else { 0 };
+                rhdr[8..12].copy_from_slice(&encoding.to_be_bytes());
                 writer.write_all(&rhdr).await.context("write rect header")?;
 
-                if need_convert {
-                    let converted = convert_pixels(&rect.data, &pf);
-                    writer
-                        .write_all(&converted)
-                        .await
-                        .context("write rect data")?;
+                let converted;
+                let pixels = if need_convert {
+                    converted = convert_pixels(&rect.data, &pf);
+                    converted.as_slice()
                 } else {
-                    writer
-                        .write_all(&rect.data)
-                        .await
-                        .context("write rect data")?;
+                    rect.data.as_slice()
+                };
+                if use_zrle {
+                    let encoder = encoder.get_or_insert_with(zrle::Encoder::new);
+                    // Compression is CPU work; let the multithread runtime
+                    // schedule input/other connections while this runs.
+                    let compressed = tokio::task::block_in_place(|| encoder.encode(
+                        pixels, usize::from(rect.width), usize::from(rect.height),
+                        usize::from(pf.bpp / 8), pf.cpixel(),
+                    ))?;
+                    let len = u32::try_from(compressed.len()).context("ZRLE rectangle too large")?;
+                    writer.write_all(&len.to_be_bytes()).await.context("write ZRLE length")?;
+                    writer.write_all(&compressed).await.context("write ZRLE data")?;
+                } else {
+                    writer.write_all(pixels).await.context("write raw rect data")?;
                 }
             }
 
@@ -486,6 +535,7 @@ async fn read_client_messages(
     update_req_tx: mpsc::Sender<bool>,
     input_tx: mpsc::Sender<InputEvent>,
     pf_tx: watch::Sender<ClientPixelFormat>,
+    zrle_tx: watch::Sender<bool>,
 ) -> Result<()> {
     loop {
         let mut msg_type = [0u8; 1];
@@ -503,6 +553,7 @@ async fn read_client_messages(
                     .await
                     .context("read SetPixelFormat")?;
                 let pf = ClientPixelFormat::from_bytes(&buf[3..19]);
+                if buf[6] == 0 || !pf.valid() { bail!("Unsupported client pixel format"); }
                 tracing::info!(
                     "Client SetPixelFormat: {}bpp {}, r_shift={} g_shift={} b_shift={}, \
                      r_max={} g_max={} b_max={}",
@@ -530,6 +581,8 @@ async fn read_client_messages(
                     .read_exact(&mut enc_buf)
                     .await
                     .context("read SetEncodings body")?;
+                let supports = enc_buf.chunks_exact(4).any(|e| e == zrle::ENCODING.to_be_bytes());
+                let _ = zrle_tx.send(supports);
             }
             // FramebufferUpdateRequest
             3 => {
@@ -581,5 +634,38 @@ async fn read_client_messages(
                 bail!("Unknown client message type: {other}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod pixel_format_tests {
+    use super::*;
+
+    #[test]
+    fn cpixel_layouts_and_validation() {
+        let mut pf = ClientPixelFormat::server_default();
+        assert!(pf.valid());
+        assert_eq!(pf.cpixel(), 0..3);
+        pf.big_endian = true;
+        assert_eq!(pf.cpixel(), 1..4);
+        pf.red_shift = 24;
+        pf.green_shift = 16;
+        pf.blue_shift = 8;
+        assert!(pf.valid());
+        assert_eq!(pf.cpixel(), 0..3);
+        pf.big_endian = false;
+        assert_eq!(pf.cpixel(), 1..4);
+        pf.bpp = 16;
+        pf.depth = 16;
+        pf.red_max = 31;
+        pf.green_max = 63;
+        pf.blue_max = 31;
+        pf.red_shift = 11;
+        pf.green_shift = 5;
+        pf.blue_shift = 0;
+        assert!(pf.valid());
+        assert_eq!(pf.cpixel(), 0..2);
+        pf.red_shift = 31;
+        assert!(!pf.valid());
     }
 }

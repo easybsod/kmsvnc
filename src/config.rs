@@ -22,6 +22,10 @@ pub struct Config {
     #[arg(short, long, default_value = "0.0.0.0")]
     pub listen: String,
 
+    /// Disable ZRLE compression and send RAW framebuffer updates.
+    #[arg(long)]
+    pub no_zrle: bool,
+
     /// Capture only; do not create or inject through uinput devices.
     #[arg(long)]
     pub no_input: bool,
