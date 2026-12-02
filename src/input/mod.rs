@@ -1,2 +1,2 @@
 pub mod keyboard;
-pub mod touch;
+pub mod mouse;

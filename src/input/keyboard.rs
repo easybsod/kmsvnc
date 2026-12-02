@@ -20,7 +20,7 @@ impl VirtualKeyboard {
 
         handle.set_evbit(EventKind::Key).context("set EV_KEY")?;
 
-        for &key in &ALL_KEYS {
+        for &key in ALL_KEYS {
             handle.set_keybit(key).context("set key bit")?;
         }
 
@@ -78,7 +78,7 @@ fn make_event(type_: u16, code: u16, value: i32) -> input_linux::sys::input_even
     ev
 }
 
-const ALL_KEYS: [Key; 85] = [
+const ALL_KEYS: &[Key] = &[
     Key::Esc,
     Key::Num1,
     Key::Num2,
@@ -108,6 +108,7 @@ const ALL_KEYS: [Key; 85] = [
     Key::RightBrace,
     Key::Enter,
     Key::LeftCtrl,
+    Key::RightCtrl,
     Key::A,
     Key::S,
     Key::D,
@@ -135,6 +136,9 @@ const ALL_KEYS: [Key; 85] = [
     Key::RightShift,
     Key::KpAsterisk,
     Key::LeftAlt,
+    Key::RightAlt,
+    Key::LeftMeta,
+    Key::RightMeta,
     Key::Space,
     Key::CapsLock,
     Key::F1,
@@ -162,6 +166,19 @@ const ALL_KEYS: [Key; 85] = [
     Key::Kp3,
     Key::Kp0,
     Key::KpDot,
+    Key::KpEnter,
+    Key::KpSlash,
+    Key::Home,
+    Key::Left,
+    Key::Up,
+    Key::Right,
+    Key::Down,
+    Key::PageUp,
+    Key::PageDown,
+    Key::End,
+    Key::Insert,
+    Key::Delete,
+    Key::Sysrq,
     Key::F11,
     Key::F12,
 ];

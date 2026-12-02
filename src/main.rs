@@ -385,11 +385,11 @@ fn do_capture(
 }
 
 async fn input_loop(input_rx: &mut mpsc::Receiver<InputEvent>, width: u32, height: u32) {
-    let mut touch = match input::touch::VirtualTouchscreen::new(width, height) {
-        Ok(t) => Some(t),
+    let mut mouse = match input::mouse::VirtualMouse::new(width, height) {
+        Ok(m) => Some(m),
         Err(e) => {
-            tracing::warn!("Failed to create virtual touchscreen: {e}");
-            tracing::warn!("Touch input will be disabled");
+            tracing::warn!("Failed to create virtual pointer: {e}");
+            tracing::warn!("Pointer input will be disabled");
             None
         }
     };
@@ -406,9 +406,9 @@ async fn input_loop(input_rx: &mut mpsc::Receiver<InputEvent>, width: u32, heigh
     while let Some(event) = input_rx.recv().await {
         match event {
             InputEvent::Pointer { button_mask, x, y } => {
-                if let Some(ref mut t) = touch {
-                    if let Err(e) = t.handle_pointer(button_mask, x, y) {
-                        tracing::warn!("Touch event error: {e}");
+                if let Some(ref mut m) = mouse {
+                    if let Err(e) = m.handle_pointer(button_mask, x, y) {
+                        tracing::warn!("Pointer event error: {e}");
                     }
                 }
             }
