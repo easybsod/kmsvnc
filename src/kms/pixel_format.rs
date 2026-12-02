@@ -1,131 +1,144 @@
 use drm_fourcc::DrmFourcc;
 
-use crate::frame_diff::{DirtyTiles, TILE_SIZE};
-
-/// Returns true if format is direct-copy (mmap bytes == BGRA output bytes).
-pub fn is_direct_copy(format: DrmFourcc) -> bool {
-    matches!(format, DrmFourcc::Xrgb8888 | DrmFourcc::Argb8888)
-}
-
-/// Incremental copy for direct-copy formats (XRGB8888/ARGB8888).
-/// Compares mmap `src` with `dst` (previous frame) in row-first order,
-/// reading mmap sequentially left-to-right within each row. This access
-/// pattern is critical for uncached GPU mmap where bus burst efficiency
-/// depends on sequential reads.
-/// Only copies tile segments that differ. Sets dirty bits in `dirty_tiles`.
-/// Returns true if any tile changed.
-pub fn copy_rows_incremental(
-    dst: &mut [u8],
-    src: &[u8],
-    width: u32,
-    height: u32,
-    pitch: u32,
-    dirty_tiles: &DirtyTiles,
-) -> bool {
-    let row_bytes = (width * 4) as usize;
-    let tiles_x = width.div_ceil(TILE_SIZE) as usize;
-    let mut any_dirty = false;
-
-    for y in 0..height {
-        let src_row = (y * pitch) as usize;
-        let dst_row = y as usize * row_bytes;
-        let ty = (y / TILE_SIZE) as usize;
-
-        for tx in 0..tiles_x {
-            let x0 = tx * TILE_SIZE as usize * 4;
-            let tw = (TILE_SIZE.min(width - tx as u32 * TILE_SIZE) * 4) as usize;
-
-            if dst[dst_row + x0..dst_row + x0 + tw]
-                != src[src_row + x0..src_row + x0 + tw]
-            {
-                dst[dst_row + x0..dst_row + x0 + tw]
-                    .copy_from_slice(&src[src_row + x0..src_row + x0 + tw]);
-                dirty_tiles.set(ty * tiles_x + tx);
-                any_dirty = true;
-            }
-        }
-    }
-    any_dirty
-}
-
-/// Convert raw framebuffer pixels to BGRA8888 format into a caller-provided buffer.
-/// The buffer is cleared and resized as needed.
-pub fn convert_to_bgra_into(
-    dst: &mut Vec<u8>,
+/// Convert raw framebuffer pixels to BGRA8888 format (VNC-native byte order: B, G, R, A).
+pub fn convert_to_bgra(
     src: &[u8],
     width: u32,
     height: u32,
     pitch: u32,
     format: DrmFourcc,
-) -> Result<(), String> {
-    match format {
-        DrmFourcc::Xrgb8888 | DrmFourcc::Argb8888 => copy_rows_into(dst, src, width, height, pitch),
-        DrmFourcc::Xbgr8888 => convert_xbgr8888_into(dst, src, width, height, pitch),
-        DrmFourcc::Abgr8888 => convert_abgr8888_into(dst, src, width, height, pitch),
-        DrmFourcc::Rgb565 => convert_rgb565_into(dst, src, width, height, pitch),
-        other => return Err(format!("Unsupported pixel format: {other:?}")),
+    x_tiled: bool,
+) -> Result<Vec<u8>, String> {
+    if x_tiled {
+        return convert_intel_x_tiled(src, width, height, pitch, format);
     }
-    Ok(())
+    match format {
+        // XRGB8888/ARGB8888 memory layout already matches VNC server format
+        // (32bpp depth=24 LE, R=16 G=8 B=0). The 4th byte is ignored (depth=24).
+        DrmFourcc::Xrgb8888 | DrmFourcc::Argb8888 => copy_rows(src, width, height, pitch),
+        DrmFourcc::Xbgr8888 => convert_xbgr8888(src, width, height, pitch),
+        DrmFourcc::Abgr8888 => convert_abgr8888(src, width, height, pitch),
+        DrmFourcc::Rgb565 => convert_rgb565(src, width, height, pitch),
+        other => Err(format!("Unsupported pixel format: {other:?}")),
+    }
+}
+
+/// Gen8+ Intel X-tiling uses 4096-byte tiles with 512 bytes per scanline
+/// and 8 scanlines per tile. This is *not* suitable for Y/Yf/4-tiling, CCS,
+/// or compressed modifiers; those remain explicitly rejected by the capturer.
+/// The scanout format XR30 has 10 bits per B, G, R component and two unused
+/// high bits, while our VNC protocol expects 8 bits per component in BGRA.
+fn convert_intel_x_tiled(
+    src: &[u8], width: u32, height: u32, pitch: u32, format: DrmFourcc,
+) -> Result<Vec<u8>, String> {
+    if format != DrmFourcc::Xrgb2101010 {
+        return Err(format!("Unsupported X-tiled pixel format: {format:?}"));
+    }
+    if pitch == 0 || pitch % 512 != 0 || width.checked_mul(4).is_none_or(|bytes| bytes > pitch) {
+        return Err(format!("Invalid Intel X-tiled framebuffer pitch: {pitch} for width {width}"));
+    }
+    let count = (width as usize).checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| "Framebuffer dimensions overflow".to_string())?;
+    let mut dst = Vec::with_capacity(count);
+    let tile_row_stride = (pitch as usize).checked_mul(8)
+        .ok_or_else(|| "X-tiled row stride overflow".to_string())?;
+    for y in 0..height as usize {
+        let tile_row_base = (y / 8) * tile_row_stride + (y % 8) * 512;
+        for x in 0..width as usize {
+            let x_byte = x * 4;
+            let offset = tile_row_base + (x_byte / 512) * 4096 + x_byte % 512;
+            let pixel = src.get(offset..offset + 4)
+                .ok_or_else(|| format!("X-tiled framebuffer too small at {x},{y}"))?;
+            let value = u32::from_le_bytes(pixel.try_into().unwrap());
+            let expand = |v: u32| ((v * 255 + 511) / 1023) as u8;
+            dst.push(expand(value & 0x3ff));
+            dst.push(expand((value >> 10) & 0x3ff));
+            dst.push(expand((value >> 20) & 0x3ff));
+            dst.push(0xff);
+        }
+    }
+    Ok(dst)
+}
+
+#[cfg(test)]
+mod intel_x_tiled_tests {
+    use super::*;
+
+    #[test]
+    fn xr30_x_tiled_two_tiles_and_two_rows() {
+        let mut buf = vec![0; 8192]; // 256x8 at pitch 1024 => two 4 KiB tiles
+        let x = 130usize;
+        let y = 3usize;
+        let value = (1023u32 << 20) | (512u32 << 10) | 256u32;
+        let offset = (x * 4 / 512) * 4096 + y * 512 + x * 4 % 512;
+        buf[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        let out = convert_intel_x_tiled(&buf, 256, 8, 1024, DrmFourcc::Xrgb2101010).unwrap();
+        assert_eq!(&out[(y * 256 + x) * 4..(y * 256 + x) * 4 + 4], &[64, 128, 255, 255]);
+    }
+
+    #[test]
+    fn xr30_rejects_invalid_tiling_pitch() {
+        assert!(convert_intel_x_tiled(&[], 120, 8, 480, DrmFourcc::Xrgb2101010).is_err());
+    }
 }
 
 /// Row-copy for formats whose memory layout matches VNC's BGRX byte order.
-fn copy_rows_into(dst: &mut Vec<u8>, src: &[u8], width: u32, height: u32, pitch: u32) {
+/// Copies each row, stripping pitch padding. No per-pixel conversion needed.
+fn copy_rows(src: &[u8], width: u32, height: u32, pitch: u32) -> Result<Vec<u8>, String> {
     let row_bytes = (width * 4) as usize;
-    let total = row_bytes * height as usize;
-    dst.clear();
-    dst.reserve(total);
     if pitch as usize == row_bytes {
-        dst.extend_from_slice(&src[..total]);
+        // No padding — bulk copy
+        let total = row_bytes * height as usize;
+        Ok(src[..total].to_vec())
     } else {
+        let mut dst = Vec::with_capacity(row_bytes * height as usize);
         for y in 0..height as usize {
             let row_start = y * pitch as usize;
             dst.extend_from_slice(&src[row_start..row_start + row_bytes]);
         }
+        Ok(dst)
     }
 }
 
 /// XBGR8888: memory layout [R, G, B, X] per pixel (little-endian u32 = 0xXXBBGGRR)
 /// Output BGRA: [B, G, R, 0xFF]
-fn convert_xbgr8888_into(dst: &mut Vec<u8>, src: &[u8], width: u32, height: u32, pitch: u32) {
-    let total = (width * height * 4) as usize;
-    dst.clear();
-    dst.reserve(total);
+fn convert_xbgr8888(src: &[u8], width: u32, height: u32, pitch: u32) -> Result<Vec<u8>, String> {
+    let mut dst = Vec::with_capacity((width * height * 4) as usize);
     for y in 0..height {
         let row = &src[(y * pitch) as usize..];
         for x in 0..width as usize {
             let off = x * 4;
             dst.push(row[off + 2]); // B
             dst.push(row[off + 1]); // G
-            dst.push(row[off]);     // R
-            dst.push(0xFF);         // A
+            dst.push(row[off]); // R
+            dst.push(0xFF); // A
         }
     }
+    Ok(dst)
 }
 
 /// ABGR8888: memory layout [R, G, B, A] per pixel (little-endian u32 = 0xAABBGGRR)
-/// Output BGRA: [B, G, R, 0xFF] (force opaque -- VNC has no alpha channel)
-fn convert_abgr8888_into(dst: &mut Vec<u8>, src: &[u8], width: u32, height: u32, pitch: u32) {
-    let total = (width * height * 4) as usize;
-    dst.clear();
-    dst.reserve(total);
+/// Output BGRA: [B, G, R, 0xFF] (force opaque — VNC has no alpha channel)
+fn convert_abgr8888(src: &[u8], width: u32, height: u32, pitch: u32) -> Result<Vec<u8>, String> {
+    let mut dst = Vec::with_capacity((width * height * 4) as usize);
     for y in 0..height {
         let row = &src[(y * pitch) as usize..];
         for x in 0..width as usize {
             let off = x * 4;
             dst.push(row[off + 2]); // B
             dst.push(row[off + 1]); // G
-            dst.push(row[off]);     // R
-            dst.push(0xFF);         // A (force opaque)
+            dst.push(row[off]); // R
+            dst.push(0xFF); // A (force opaque)
         }
     }
+    Ok(dst)
 }
 
 /// RGB565: memory layout [GGGBBBBB, RRRRRGGG] per pixel (little-endian u16)
 /// Output BGRA
-fn convert_rgb565_into(dst: &mut Vec<u8>, src: &[u8], width: u32, height: u32, pitch: u32) {
-    let total = (width * height * 4) as usize;
-    dst.clear();
-    dst.reserve(total);
+fn convert_rgb565(src: &[u8], width: u32, height: u32, pitch: u32) -> Result<Vec<u8>, String> {
+    let mut dst = Vec::with_capacity((width * height * 4) as usize);
     for y in 0..height {
         let row = &src[(y * pitch) as usize..];
         for x in 0..width as usize {
@@ -139,7 +152,8 @@ fn convert_rgb565_into(dst: &mut Vec<u8>, src: &[u8], width: u32, height: u32, p
             dst.push((b << 3) | (b >> 2)); // B
             dst.push((g << 2) | (g >> 4)); // G
             dst.push((r << 3) | (r >> 2)); // R
-            dst.push(0xFF);                // A
+            dst.push(0xFF); // A
         }
     }
+    Ok(dst)
 }

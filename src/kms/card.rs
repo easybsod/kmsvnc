@@ -21,7 +21,11 @@ impl Card {
         let card = Card(file);
         // Release DRM master so other apps (e.g. EGLFS) can acquire it.
         // kmsvnc only reads framebuffers and doesn't need master privileges.
-        let _ = card.release_master_lock();
+        if let Err(e) = card.release_master_lock() {
+            tracing::debug!("{path}: DRM master not held/release skipped: {e}");
+        } else {
+            tracing::info!("Released DRM master on {path}");
+        }
         Ok(card)
     }
 }
