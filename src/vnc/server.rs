@@ -380,7 +380,7 @@ pub async fn handle_client(
     let (update_req_tx, mut update_req_rx) = mpsc::channel::<bool>(4);
     let (pf_tx, pf_rx) = watch::channel(ClientPixelFormat::server_default());
 
-    let reader_handle = tokio::spawn(async move {
+    let mut reader_handle = tokio::spawn(async move {
         let r = read_client_messages(reader, update_req_tx, input_tx, pf_tx).await;
         if let Err(e) = &r {
             tracing::debug!("Client reader ended: {e}");
@@ -389,7 +389,7 @@ pub async fn handle_client(
     });
 
     // Writer: each client tracks its own prev-sent buffer for diffing
-    let mut prev_sent: Option<Vec<u8>> = None;
+    let mut prev_sent: Option<Arc<Vec<u8>>> = None;
     let w32 = width as u32;
     let h32 = height as u32;
 
@@ -400,7 +400,9 @@ pub async fn handle_client(
                 None => return Ok::<(), anyhow::Error>(()),
             };
 
-            if incremental {
+            if incremental || prev_sent.is_none() {
+                // Always wait for a fresh capture on the first request.
+                frame_rx.borrow_and_update();
                 // Wait for a new frame from the capture loop
                 if frame_rx.changed().await.is_err() {
                     return Ok(());
@@ -413,7 +415,7 @@ pub async fn handle_client(
             let frame = frame_rx.borrow_and_update().clone();
 
             let rects = if incremental {
-                frame_diff::compute_dirty_rects(prev_sent.as_deref(), &frame, w32, h32)
+                frame_diff::compute_dirty_rects(prev_sent.as_ref().map(|f| f.as_slice()), &frame, w32, h32)
             } else {
                 // Non-incremental: full frame
                 vec![Rect {
@@ -425,7 +427,7 @@ pub async fn handle_client(
                 }]
             };
 
-            prev_sent = Some((*frame).clone());
+            prev_sent = Some(frame.clone());
 
             // Get current client pixel format
             let pf = pf_rx.borrow().clone();
@@ -468,14 +470,11 @@ pub async fn handle_client(
 
     tokio::select! {
         r = writer_loop => {
-            r?;
+            reader_handle.abort();
+            r
         }
-        r = reader_handle => {
-            r??;
-        }
+        r = &mut reader_handle => r?,
     }
-
-    Ok(())
 }
 
 async fn read_client_messages(

@@ -5,7 +5,7 @@ mod kms;
 mod vnc;
 
 use std::fs;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -131,14 +131,25 @@ async fn main() -> Result<()> {
     let shutdown = Arc::new(AtomicBool::new(false));
     let shutdown_capture = shutdown.clone();
 
+    // Count active connections, including handshakes. A drop guard also
+    // releases the count on aborted or failed client tasks.
+    let clients = Arc::new(AtomicUsize::new(0));
+    let capture_clients = clients.clone();
     // Spawn capture loop
-    let fps = config.fps;
+    let fps = config.fps.max(1);
     let capture_handle = tokio::task::spawn_blocking(move || {
-        capture_loop(capture_fn, frame_tx, fps, shutdown_capture)
+        capture_loop(capture_fn, frame_tx, fps, shutdown_capture, capture_clients)
     });
 
     // Spawn input handler
-    let input_handle = tokio::spawn(async move { input_loop(&mut input_rx, width, height).await });
+    let no_input = config.no_input;
+    let input_handle = tokio::spawn(async move {
+        if no_input {
+            while input_rx.recv().await.is_some() {}
+        } else {
+            input_loop(&mut input_rx, width, height).await;
+        }
+    });
 
     // Share password across client tasks
     let password = Arc::new(config.password);
@@ -168,7 +179,9 @@ async fn main() -> Result<()> {
                 let password = password.clone();
                 let w = width as u16;
                 let h = height as u16;
+                let client = ClientGuard::new(clients.clone());
                 tokio::spawn(async move {
+                    let _client = client;
                     if let Err(e) = server::handle_client(stream, w, h, frame_rx, input_tx, password.as_deref()).await {
                         tracing::info!("Client {peer} disconnected: {e}");
                     }
@@ -189,11 +202,23 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+struct ClientGuard(Arc<AtomicUsize>);
+impl ClientGuard {
+    fn new(clients: Arc<AtomicUsize>) -> Self {
+        clients.fetch_add(1, Ordering::Relaxed);
+        Self(clients)
+    }
+}
+impl Drop for ClientGuard {
+    fn drop(&mut self) { self.0.fetch_sub(1, Ordering::Relaxed); }
+}
+
 fn capture_loop(
     mut capture_fn: CaptureFn,
     frame_tx: watch::Sender<Arc<Vec<u8>>>,
     fps: u32,
     shutdown: Arc<AtomicBool>,
+    clients: Arc<AtomicUsize>,
 ) {
     let frame_interval = Duration::from_micros(1_000_000 / fps as u64);
 
@@ -203,6 +228,11 @@ fn capture_loop(
             break;
         }
 
+        if clients.load(Ordering::Relaxed) == 0 {
+            // Keep the latency bound to one normal capture interval on connect.
+            std::thread::sleep(frame_interval.min(Duration::from_millis(50)));
+            continue;
+        }
         let start = Instant::now();
 
         match capture_fn() {

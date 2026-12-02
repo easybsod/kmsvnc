@@ -3,7 +3,7 @@ use clap::Parser;
 #[derive(Parser, Debug)]
 #[command(
     name = "kmsvnc",
-    about = "KMS-based VNC server with touch & keyboard input"
+    about = "KMS-based VNC server with mouse & keyboard input"
 )]
 pub struct Config {
     /// DRM device path (e.g. /dev/dri/card0). Auto-detects if not specified.
@@ -21,6 +21,10 @@ pub struct Config {
     /// VNC listen address
     #[arg(short, long, default_value = "0.0.0.0")]
     pub listen: String,
+
+    /// Capture only; do not create or inject through uinput devices.
+    #[arg(long)]
+    pub no_input: bool,
 
     /// VNC password for authentication (Type 2). No auth if omitted.
     #[arg(long)]
