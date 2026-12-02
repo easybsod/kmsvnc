@@ -4,12 +4,12 @@ A lightweight VNC server for Linux that captures the screen directly from the KM
 
 ## Features
 
-- **KMS/DRM screen capture** — reads the GPU framebuffer directly, works without a display server
+- **KMS/DRM screen capture** — reads the GPU framebuffer directly and releases DRM master immediately so GDM/Mutter can own modesetting
 - **Dumb buffer fallback** — works with simpledrm, vkms, and other drivers that lack PRIME export
 - **Linux fbdev fallback** — captures from `/dev/fb*` when DRM is unavailable entirely
 - **Minimal RFB protocol** — standard VNC clients (TigerVNC, Remmina, KRDC, etc.) connect out of the box
-- **Virtual touch input** — VNC pointer events are translated to Linux multitouch events via uinput
-- **Virtual keyboard** — VNC key events are mapped from X11 keysyms to Linux input codes
+- **Virtual mouse input** — VNC absolute pointer coordinates, left/middle/right buttons, and wheel events are injected through a USB-tablet-style uinput pointer that libinput/Wayland recognizes as a normal pointer
+- **Virtual keyboard** — VNC key events are mapped from X11 keysyms to Linux input codes and exposed as a seat0 keyboard
 - **Incremental updates** — 64px tile-based dirty rectangle detection to reduce bandwidth
 - **Pixel format negotiation** — respects client `SetPixelFormat` requests (any bpp/endianness/shifts)
 - **Multiple DRM formats** — XRGB8888, ARGB8888, XBGR8888, ABGR8888, RGB565

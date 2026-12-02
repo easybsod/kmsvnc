@@ -28,7 +28,7 @@ The GPU is using a tiled/compressed framebuffer layout that cannot be read via m
 - The CRTC's framebuffer may have changed format or become inaccessible. Run with `RUST_LOG=debug` to see the detected DRM format and modifier.
 - If using NVIDIA proprietary drivers, KMS capture may not be supported. Use `nouveau` or a different GPU.
 
-## Touch/keyboard input not working
+## Mouse/keyboard input not working
 
 - Check that `/dev/uinput` exists: `ls -l /dev/uinput`. If missing, load the module:
   ```bash
@@ -39,7 +39,12 @@ The GPU is using a tiled/compressed framebuffer layout that cannot be read via m
   sudo usermod -aG input $USER
   ```
   Re-login is required after adding the group.
-- Verify the virtual devices were created: `evtest` should list `kmsvnc-touch` and `kmsvnc-keyboard`.
+- Verify the virtual devices were created: `libinput list-devices` should list `kmsvnc-pointer` with `Capabilities: pointer` and `kmsvnc-keyboard` with `Capabilities: keyboard`.
+- Both devices should be attached to `seat0`; check with `loginctl seat-status seat0`.
+
+## GDM/GNOME cannot start while kmsvnc is running
+
+The primary DRM node automatically grants DRM master to the first opener. kmsvnc releases that master lock immediately after probing the active output, allowing GDM/Mutter to take ownership while kmsvnc keeps privileged read access to the framebuffer. If GNOME still reports `Failed to open gpu ... EBUSY`, verify you are running a build that logs `Released DRM master on /dev/dri/card*` when kmsvnc starts before GDM.
 
 ## "PRIME export failed" / dumb buffer fallback
 
