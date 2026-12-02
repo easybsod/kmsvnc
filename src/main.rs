@@ -152,7 +152,7 @@ async fn main() -> Result<()> {
     });
 
     // Share password across client tasks
-    let allow_zrle = !config.no_zrle;
+    let compression_level = u32::try_from(config.compression_level).ok();
     let password = Arc::new(config.password);
 
     // VNC server listen loop
@@ -183,7 +183,7 @@ async fn main() -> Result<()> {
                 let client = ClientGuard::new(clients.clone());
                 tokio::spawn(async move {
                     let _client = client;
-                    if let Err(e) = server::handle_client(stream, w, h, frame_rx, input_tx, password.as_deref(), allow_zrle).await {
+                    if let Err(e) = server::handle_client(stream, w, h, frame_rx, input_tx, password.as_deref(), compression_level).await {
                         tracing::info!("Client {peer} disconnected: {e}");
                     }
                 });

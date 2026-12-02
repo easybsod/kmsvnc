@@ -6,7 +6,6 @@ use anyhow::Result;
 use flate2::{write::ZlibEncoder, Compression};
 
 pub const ENCODING: i32 = 16;
-const LEVEL: u32 = 3;
 const TILE: usize = 64;
 
 pub struct Encoder {
@@ -16,9 +15,9 @@ pub struct Encoder {
 }
 
 impl Encoder {
-    pub fn new() -> Self {
+    pub fn new(level: u32) -> Self {
         Self {
-            stream: ZlibEncoder::new(Vec::new(), Compression::new(LEVEL)),
+            stream: ZlibEncoder::new(Vec::new(), Compression::new(level)),
             tile_data: Vec::with_capacity(TILE * TILE * 4),
             plain: Vec::new(),
         }
@@ -137,9 +136,23 @@ mod tests {
     }
 
     #[test]
+    fn all_compression_levels_produce_valid_zrle() {
+        for level in 0..=9 {
+            let mut encoder = Encoder::new(level);
+            let mut decoder = Decompress::new(true);
+            let pixels = vec![42; 64 * 64 * 4];
+            let compressed = encoder.encode(&pixels, 64, 64, 4, 0..3).unwrap();
+            let mut decoded = Vec::with_capacity(128);
+            decoder.decompress_vec(&compressed, &mut decoded, FlushDecompress::Sync).unwrap();
+            assert_eq!(decoder.total_in(), compressed.len() as u64);
+            assert_eq!(decoded, [1, 42, 42, 42]);
+        }
+    }
+
+    #[test]
     fn persistent_stream_and_independent_clients() {
-        let mut a = Encoder::new();
-        let mut b = Encoder::new();
+        let mut a = Encoder::new(3);
+        let mut b = Encoder::new(3);
         let mut da = Decompress::new(true);
         let mut db = Decompress::new(true);
         for i in 1..=3u8 {

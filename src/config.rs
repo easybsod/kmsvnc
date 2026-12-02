@@ -22,9 +22,9 @@ pub struct Config {
     #[arg(short, long, default_value = "0.0.0.0")]
     pub listen: String,
 
-    /// Disable ZRLE compression and send RAW framebuffer updates.
-    #[arg(long)]
-    pub no_zrle: bool,
+    /// ZRLE compression level (0-9); -1 disables ZRLE and uses RAW.
+    #[arg(long, default_value_t = 3, allow_negative_numbers = true, value_parser = clap::value_parser!(i32).range(-1..=9))]
+    pub compression_level: i32,
 
     /// Capture only; do not create or inject through uinput devices.
     #[arg(long)]
@@ -33,4 +33,28 @@ pub struct Config {
     /// VNC password for authentication (Type 2). No auth if omitted.
     #[arg(long)]
     pub password: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compression_level_defaults_and_valid_values() {
+        assert_eq!(Config::try_parse_from(["kmsvnc"]).unwrap().compression_level, 3);
+        for level in -1..=9 {
+            let value = level.to_string();
+            let config = Config::try_parse_from(["kmsvnc", "--compression-level", &value]).unwrap();
+            assert_eq!(config.compression_level, level);
+        }
+        assert_eq!(Config::try_parse_from(["kmsvnc", "--compression-level=-1"]).unwrap().compression_level, -1);
+    }
+
+    #[test]
+    fn compression_level_rejects_invalid_values() {
+        for value in ["-2", "10", "1.5", "abc"] {
+            assert!(Config::try_parse_from(["kmsvnc", "--compression-level", value]).is_err());
+        }
+        assert!(Config::try_parse_from(["kmsvnc", "--no-zrle"]).is_err());
+    }
 }

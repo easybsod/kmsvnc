@@ -248,7 +248,7 @@ pub async fn handle_client(
     mut frame_rx: watch::Receiver<Arc<Vec<u8>>>,
     input_tx: mpsc::Sender<InputEvent>,
     password: Option<&str>,
-    allow_zrle: bool,
+    compression_level: Option<u32>,
 ) -> Result<()> {
     // === RFB Handshake ===
 
@@ -474,7 +474,7 @@ pub async fn handle_client(
             // Get current client pixel format
             let pf = pf_rx.borrow().clone();
             let need_convert = !pf.matches_server_default();
-            let use_zrle = allow_zrle && *zrle_rx.borrow();
+            let zrle_level = compression_level.filter(|_| *zrle_rx.borrow());
 
             // Build FramebufferUpdate
             let num_rects = rects.len() as u16;
@@ -490,7 +490,7 @@ pub async fn handle_client(
                 rhdr[2..4].copy_from_slice(&rect.y.to_be_bytes());
                 rhdr[4..6].copy_from_slice(&rect.width.to_be_bytes());
                 rhdr[6..8].copy_from_slice(&rect.height.to_be_bytes());
-                let encoding = if use_zrle { zrle::ENCODING } else { 0 };
+                let encoding = if zrle_level.is_some() { zrle::ENCODING } else { 0 };
                 rhdr[8..12].copy_from_slice(&encoding.to_be_bytes());
                 writer.write_all(&rhdr).await.context("write rect header")?;
 
@@ -501,8 +501,8 @@ pub async fn handle_client(
                 } else {
                     rect.data.as_slice()
                 };
-                if use_zrle {
-                    let encoder = encoder.get_or_insert_with(zrle::Encoder::new);
+                if let Some(level) = zrle_level {
+                    let encoder = encoder.get_or_insert_with(|| zrle::Encoder::new(level));
                     // Compression is CPU work; let the multithread runtime
                     // schedule input/other connections while this runs.
                     let compressed = tokio::task::block_in_place(|| encoder.encode(
