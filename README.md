@@ -27,6 +27,7 @@ pixel-format negotiation and optional VNC authentication remain available.
 | CRTC transitions | Reads the current scanout rather than falling back to the startup framebuffer; validates scanout at CPU-copy or GPU-snapshot completion, with up to three capture attempts. A transient failure retains the last good frame. |
 | Resolution changes | Detects DRM mode-size changes and exits with status 75 so a supervisor can restart the server and renegotiate dimensions; the virtual pointer is recreated for the new size. |
 | Independent clients | Each connection keeps its own previous framebuffer for 64×64 dirty-tile comparisons. One client's update does not consume another's changes. A queued full refresh is not discarded during request coalescing. |
+| RFB update delivery | Merges adjacent dirty tiles without filling gaps, batches socket writes with `TCP_NODELAY`, and flushes each complete update immediately. No option is required. |
 | Idle capture | Suspends periodic capture when there are no clients. The first update after reconnect waits for a fresh capture; initial probing still occurs at startup. |
 | ZRLE | Adds RFB encoding 16 with lossless solid, packed-palette and raw CPIXEL tiles, a persistent zlib stream per connection and a configurable fixed compression level. Clients without ZRLE receive RAW. |
 | Capture-only mode | Adds `--no-input` to disable virtual input device creation and injection. |

@@ -4,7 +4,7 @@ use anyhow::{bail, Context, Result};
 use cipher::{BlockEncrypt, KeyInit};
 use des::Des;
 use rand::Rng;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufWriter};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 
@@ -27,6 +27,14 @@ pub struct Rect {
     pub height: u16,
     /// BGRA pixel data for this rectangle, row-major.
     pub data: Vec<u8>,
+}
+
+/// RFB has a u16 rectangle count, not a limit on dirty tiles. If an extremely
+/// fragmented update exceeds that wire field, refresh the complete current
+/// frame rather than truncating/wrapping the count or dropping client changes.
+fn fit_update_rectangles(rects: Vec<Rect>, frame: &[u8], width: u16, height: u16) -> Vec<Rect> {
+    if rects.len() <= usize::from(u16::MAX) { return rects; }
+    vec![Rect { x: 0, y: 0, width, height, data: frame.to_vec() }]
 }
 
 /// Client-negotiated pixel format.
@@ -250,6 +258,9 @@ pub async fn handle_client(
     password: Option<&str>,
     compression_level: Option<u32>,
 ) -> Result<()> {
+    // Batch framebuffer writes below; do not let Nagle/delayed ACK hold the
+    // final small chunk of an interactive update or a handshake response.
+    stream.set_nodelay(true).context("enable TCP_NODELAY")?;
     // === RFB Handshake ===
 
     stream
@@ -412,7 +423,10 @@ pub async fn handle_client(
 
     // === Message loop ===
 
-    let (reader, mut writer) = stream.into_split();
+    let (reader, writer) = stream.into_split();
+    // Bounded per-client buffering, flushed at every update boundary (including
+    // empty updates). No timer, frame queue, or waiting to fill the buffer.
+    let mut writer = BufWriter::with_capacity(64 * 1024, writer);
     let (update_req_tx, mut update_req_rx) = mpsc::channel::<bool>(4);
     let (pf_tx, pf_rx) = watch::channel(ClientPixelFormat::server_default());
     let (zrle_tx, zrle_rx) = watch::channel(false);
@@ -469,6 +483,7 @@ pub async fn handle_client(
                 }]
             };
 
+            let rects = fit_update_rectangles(rects, &frame, width, height);
             prev_sent = Some(frame.clone());
 
             // Get current client pixel format
@@ -477,7 +492,7 @@ pub async fn handle_client(
             let zrle_level = compression_level.filter(|_| *zrle_rx.borrow());
 
             // Build FramebufferUpdate
-            let num_rects = rects.len() as u16;
+            let num_rects = u16::try_from(rects.len()).context("FramebufferUpdate rectangle count overflow")?;
             let mut hdr = [0u8; 4];
             hdr[0] = 0; // type
                         // hdr[1] = 0; // padding (already zero)
@@ -517,7 +532,7 @@ pub async fn handle_client(
                 }
             }
 
-            writer.flush().await.ok();
+            writer.flush().await.context("flush framebuffer update")?;
         }
     };
 
@@ -634,6 +649,87 @@ async fn read_client_messages(
                 bail!("Unknown client message type: {other}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod update_delivery_tests {
+    use super::*;
+
+    #[test]
+    fn protocol_count_overflow_refreshes_every_pixel_instead_of_dropping_tiles() {
+        let rects = (0..=u16::MAX).map(|_| Rect {
+            x: 0, y: 0, width: 0, height: 0, data: Vec::new(),
+        }).collect();
+        let frame = vec![9; 2 * 4];
+        let fitted = fit_update_rectangles(rects, &frame, 2, 1);
+        assert_eq!(fitted.len(), 1);
+        assert_eq!((fitted[0].x, fitted[0].y, fitted[0].width, fitted[0].height), (0, 0, 2, 1));
+        assert_eq!(fitted[0].data, frame);
+    }
+
+    #[test]
+    fn normal_update_regions_are_not_recopied() {
+        let data = vec![1; 4];
+        let pointer = data.as_ptr();
+        let fitted = fit_update_rectangles(vec![Rect { x: 0, y: 0, width: 1, height: 1, data }], &[1; 4], 1, 1);
+        assert_eq!(fitted[0].data.as_ptr(), pointer);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn nodelay_and_small_full_or_empty_updates_are_delivered_without_waiting() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = std::net::TcpStream::connect_timeout(&listener.local_addr().unwrap(), Duration::from_secs(2)).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        client.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let server = server.into_std().unwrap();
+        let option_probe = server.try_clone().unwrap();
+        let server = TcpStream::from_std(server).unwrap();
+        let pixels = Arc::new(vec![17, 34, 51, 255]);
+        let (frames, receiver) = watch::channel(pixels.clone());
+        let (input, _events) = mpsc::channel(1);
+        let handler = tokio::spawn(handle_client(server, 1, 1, receiver, input, None, Some(3)));
+        let stop = Arc::new(AtomicBool::new(false));
+        let done = stop.clone();
+        let publisher = std::thread::spawn(move || {
+            for _ in 0..400 {
+                if done.load(Ordering::Relaxed) || frames.send(pixels.clone()).is_err() { break; }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let result = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            let mut banner = [0; 12]; client.read_exact(&mut banner)?;
+            assert_eq!(&banner, b"RFB 003.008\n");
+            client.write_all(&banner)?;
+            let mut security = [0; 2]; client.read_exact(&mut security)?;
+            assert_eq!(security, [1, 1]); client.write_all(&[1])?;
+            let mut status = [0; 4]; client.read_exact(&mut status)?; assert_eq!(status, [0; 4]);
+            client.write_all(&[1])?;
+            let mut init = [0; 24]; client.read_exact(&mut init)?;
+            let name_len = u32::from_be_bytes(init[20..24].try_into().unwrap()) as usize;
+            let mut name = vec![0; name_len]; client.read_exact(&mut name)?;
+            client.write_all(&[2, 0, 0, 1, 0, 0, 0, 0])?; // RAW
+            client.write_all(&[3, 0, 0, 0, 0, 0, 0, 1, 0, 1])?;
+            let mut update = [0; 4]; client.read_exact(&mut update)?;
+            assert_eq!(update, [0, 0, 0, 1]);
+            let mut rect = [0; 12]; client.read_exact(&mut rect)?;
+            assert_eq!(rect, [0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0]);
+            let mut pixel = [0; 4]; client.read_exact(&mut pixel)?;
+            assert_eq!(pixel, [17, 34, 51, 255]);
+            client.write_all(&[3, 1, 0, 0, 0, 0, 0, 1, 0, 1])?;
+            client.read_exact(&mut update)?; assert_eq!(update, [0; 4]);
+            Ok(())
+        }).await;
+        stop.store(true, Ordering::Relaxed);
+        publisher.join().unwrap();
+        assert!(option_probe.nodelay().unwrap());
+        result.unwrap().unwrap();
+        let _ = handler.await.unwrap(); // clean EOF or frame-channel shutdown
     }
 }
 
