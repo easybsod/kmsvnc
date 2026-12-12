@@ -19,6 +19,8 @@ pub fn convert_to_bgra(
         DrmFourcc::Xbgr8888 => convert_xbgr8888(src, width, height, pitch),
         DrmFourcc::Abgr8888 => convert_abgr8888(src, width, height, pitch),
         DrmFourcc::Rgb565 => convert_rgb565(src, width, height, pitch),
+        DrmFourcc::Xrgb2101010 | DrmFourcc::Argb2101010 => convert_rgb2101010(src, width, height, pitch, false),
+        DrmFourcc::Xbgr2101010 | DrmFourcc::Abgr2101010 => convert_rgb2101010(src, width, height, pitch, true),
         other => Err(format!("Unsupported pixel format: {other:?}")),
     }
 }
@@ -92,6 +94,60 @@ mod intel_x_tiled_tests {
     #[test]
     fn xr30_rejects_invalid_tiling_pitch() {
         assert!(convert_intel_x_tiled(&[], 120, 8, 480, DrmFourcc::Xrgb2101010).is_err());
+    }
+}
+
+/// Linear 10-bit RGB/BGR scanout, with ignored alpha/unused high bits.
+fn convert_rgb2101010(src: &[u8], width: u32, height: u32, pitch: u32, red_low: bool) -> Result<Vec<u8>, String> {
+    let row_bytes = width.checked_mul(4).ok_or("10-bit row size overflow")? as usize;
+    let size = (pitch as usize).checked_mul(height as usize).ok_or("10-bit mapping size overflow")?;
+    if row_bytes > pitch as usize || src.len() < size {
+        return Err("Invalid or truncated linear 10-bit framebuffer".into());
+    }
+    let count = row_bytes.checked_mul(height as usize).ok_or("10-bit output size overflow")?;
+    let mut dst = Vec::with_capacity(count);
+    for y in 0..height as usize {
+        let row = &src[y * pitch as usize..y * pitch as usize + row_bytes];
+        for pixel in row.chunks_exact(4) {
+            let value = u32::from_le_bytes(pixel.try_into().unwrap());
+            let expand = |v: u32| ((v * 255 + 511) / 1023) as u8;
+            let low = expand(value & 1023);
+            let green = expand((value >> 10) & 1023);
+            let high = expand((value >> 20) & 1023);
+            let (blue, red) = if red_low { (high, low) } else { (low, high) };
+            dst.extend_from_slice(&[blue, green, red, 255]);
+        }
+    }
+    Ok(dst)
+}
+
+#[cfg(test)]
+mod linear_10bit_tests {
+    use super::*;
+
+    #[test]
+    fn channel_order_alpha_and_pitch_padding() {
+        let value = (1023u32 | (512 << 10) | (256 << 20) | (3 << 30)).to_le_bytes();
+        let mut src = [0u8; 16];
+        src[..4].copy_from_slice(&value);
+        src[8..12].copy_from_slice(&value);
+        for (format, pixel) in [
+            (DrmFourcc::Xrgb2101010, [255, 128, 64, 255]),
+            (DrmFourcc::Argb2101010, [255, 128, 64, 255]),
+            (DrmFourcc::Xbgr2101010, [64, 128, 255, 255]),
+            (DrmFourcc::Abgr2101010, [64, 128, 255, 255]),
+        ] {
+            let result = convert_to_bgra(&src, 1, 2, 8, format, false).unwrap();
+            assert_eq!(result, pixel.repeat(2), "{format:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_rows_and_short_mappings() {
+        let f = DrmFourcc::Abgr2101010;
+        assert!(convert_to_bgra(&[0; 8], 3, 1, 8, f, false).is_err());
+        assert!(convert_to_bgra(&[0; 7], 1, 1, 8, f, false).is_err());
+        assert!(convert_to_bgra(&[], u32::MAX, 1, 8, f, false).is_err());
     }
 }
 

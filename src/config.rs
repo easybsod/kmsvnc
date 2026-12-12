@@ -12,6 +12,10 @@ pub struct Config {
     #[arg(short, long)]
     pub device: Option<String>,
 
+    /// Try EGL/GLES GPU snapshots before CPU mmap capture (optional runtime libraries).
+    #[arg(long)]
+    pub gpu_readback: bool,
+
     /// VNC listen port
     #[arg(short, long, default_value_t = 5900)]
     pub port: u16,
@@ -52,6 +56,12 @@ mod tests {
             Config::try_parse_from(["kmsvnc", "--listen", "0.0.0.0"]).unwrap().listen,
             "0.0.0.0"
         );
+    }
+
+    #[test]
+    fn gpu_readback_is_opt_in() {
+        assert!(!Config::try_parse_from(["kmsvnc"]).unwrap().gpu_readback);
+        assert!(Config::try_parse_from(["kmsvnc", "--gpu-readback"]).unwrap().gpu_readback);
     }
 
     #[test]

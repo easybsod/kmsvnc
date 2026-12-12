@@ -24,13 +24,13 @@ use vnc::server::{self, InputEvent};
 type CaptureFn = Box<dyn FnMut() -> Result<Vec<u8>> + Send>;
 
 /// Try to set up DRM capture for a specific card path.
-fn try_drm_capture(path: &str) -> Result<(u32, u32, Vec<u8>, CaptureFn)> {
+fn try_drm_capture(path: &str, gpu_readback: bool) -> Result<(u32, u32, Vec<u8>, CaptureFn)> {
     let (card, outputs) = capture::open_card_path(path)?;
     let output = &outputs[0];
     let width = output.width;
     let height = output.height;
     tracing::info!("Output: {} ({}x{})", output.connector_name, width, height);
-    let mut capturer = capture::Capturer::new(card, output);
+    let mut capturer = capture::Capturer::new(card, output, gpu_readback);
     let initial_data = capturer.capture()?;
     let capture_fn: CaptureFn = Box::new(move || capturer.capture());
     Ok((width, height, initial_data, capture_fn))
@@ -50,7 +50,7 @@ fn try_fbdev_capture(path: &str) -> Result<(u32, u32, Vec<u8>, CaptureFn)> {
 fn setup_capture(config: &Config) -> Result<(u32, u32, Vec<u8>, CaptureFn)> {
     if let Some(ref path) = config.device {
         // User specified a device — try as DRM first, then as fbdev
-        match try_drm_capture(path) {
+        match try_drm_capture(path, config.gpu_readback) {
             Ok(result) => return Ok(result),
             Err(drm_err) => {
                 tracing::debug!("DRM capture failed for {path}: {drm_err}");
@@ -71,7 +71,7 @@ fn setup_capture(config: &Config) -> Result<(u32, u32, Vec<u8>, CaptureFn)> {
             let width = output.width;
             let height = output.height;
             tracing::info!("Output: {} ({}x{})", output.connector_name, width, height);
-            let mut capturer = capture::Capturer::new(card, output);
+            let mut capturer = capture::Capturer::new(card, output, config.gpu_readback);
             let initial_data = capturer.capture()?;
             let capture_fn: CaptureFn = Box::new(move || capturer.capture());
             return Ok((width, height, initial_data, capture_fn));

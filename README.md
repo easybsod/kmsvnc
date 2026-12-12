@@ -21,9 +21,10 @@ pixel-format negotiation and optional VNC authentication remain available.
 | --- | --- |
 | Pointer | Replaces multitouch emulation with a USB-tablet-style absolute uinput pointer. RFB coordinates map to desktop coordinates; left, middle and right buttons and vertical/horizontal wheel events are supported. |
 | Keyboard | Expands advertised Linux key capabilities for right-side modifiers, Super/Meta, keypad, navigation and editing keys; writes complete uinput event buffers for keyboard and pointer. |
-| DRM compatibility | Retains upstream DRM master release, adds diagnostics, and supports Intel X-tiled XR30 (XRGB2101010) with 10-bit to 8-bit conversion and correctly aligned partial tile bands. |
+| DRM compatibility | Retains upstream DRM master release and supports Intel X-tiled XR30 with correctly aligned partial tile bands. The CPU path also supports linear 10-bit RGB/BGR and selected uncompressed Nouveau block-linear layouts. |
+| GPU readback | Optional `--gpu-readback` copies supported scanout buffers on the selected GPU before reading the snapshot into system memory. Off by default. |
 | Framebuffer lifetime | Uses a bounded four-entry mmap cache keyed by retained DMA-BUF identity and layout, closes transient GETFB/GETFB2 GEM handles, and unmaps evicted buffers. Unsupported layouts are rejected instead of guessed. |
-| CRTC transitions | Reads the current scanout rather than falling back to the startup framebuffer; checks the framebuffer ID before/after copying and retries up to three times if it changes. A transient failure retains the last good frame. |
+| CRTC transitions | Reads the current scanout rather than falling back to the startup framebuffer; validates scanout at CPU-copy or GPU-snapshot completion, with up to three capture attempts. A transient failure retains the last good frame. |
 | Resolution changes | Detects DRM mode-size changes and exits with status 75 so a supervisor can restart the server and renegotiate dimensions; the virtual pointer is recreated for the new size. |
 | Independent clients | Each connection keeps its own previous framebuffer for 64×64 dirty-tile comparisons. One client's update does not consume another's changes. A queued full refresh is not discarded during request coalescing. |
 | Idle capture | Suspends periodic capture when there are no clients. The first update after reconnect waits for a fresh capture; initial probing still occurs at startup. |
@@ -136,6 +137,13 @@ Replace `card0` with your actual primary card; preferably use its persistent
 (`renderD*`) are not scanout devices. Alternatively, select a readable
 fbdev device with `--device /dev/fb0` where supported.
 
+On DRM devices with slow CPU readback, try `--gpu-readback`. It uses optional
+EGL, OpenGL ES and GBM libraries to snapshot a supported single-plane RGB
+scanout on the selected GPU, then reads the pixels into system memory. If the
+GPU backend is unavailable, kmsvnc tries its normal CPU capture path. Support
+and performance depend on the driver and scanout format. This does not change
+RFB encoding or enable GPU video encoding.
+
 ### 4. Compression and performance
 
 ```sh
@@ -193,6 +201,7 @@ overrides and removal. Keep machine-specific settings outside the repository.
 | Option | Default | Purpose |
 | --- | --- | --- |
 | `-d, --device <path>` | auto | DRM primary card or fbdev device |
+| `--gpu-readback` | off | Try GPU-assisted DRM snapshot capture before CPU mmap |
 | `-p, --port <port>` | 5900 | TCP listening port |
 | `-f, --fps <fps>` | 30 | Maximum target capture rate; actual FPS may be lower |
 | `-l, --listen <address>` | 127.0.0.1 | Listening address |
