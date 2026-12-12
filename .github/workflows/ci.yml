@@ -14,6 +14,20 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Check publication history and source archive
+        env:
+          UPSTREAM_BASE: e2bd05c8f0422357782ee4a0f069946ae11d3012
+        run: |
+          set -eu
+          python3 tools/check-publication.py history "$UPSTREAM_BASE" HEAD
+          ARCHIVE=$(mktemp)
+          trap 'rm -f "$ARCHIVE"' EXIT
+          git archive --format=tar HEAD > "$ARCHIVE"
+          python3 tools/check-publication.py source HEAD "$ARCHIVE"
       - uses: dtolnay/rust-toolchain@stable
       - name: Test
         run: cargo test --locked
