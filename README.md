@@ -138,12 +138,24 @@ Replace `card0` with your actual primary card; preferably use its persistent
 (`renderD*`) are not scanout devices. Alternatively, select a readable
 fbdev device with `--device /dev/fb0` where supported.
 
-On DRM devices with slow CPU readback, try `--gpu-readback`. It uses optional
-EGL, OpenGL ES and GBM libraries to snapshot a supported single-plane RGB
-scanout on the selected GPU, then reads the pixels into system memory. If the
-GPU backend is unavailable, kmsvnc tries its normal CPU capture path. Support
-and performance depend on the driver and scanout format. This does not change
-RFB encoding or enable GPU video encoding.
+#### Optional GPU readback
+
+Start with the default CPU path. If capture is slow, compare the same desktop
+and device with `--gpu-readback` enabled:
+
+```sh
+sudo ./target/release/kmsvnc --device /dev/dri/card0 --gpu-readback --log-level debug
+```
+
+This option is off by default and applies to DRM capture only. It loads the
+system EGL, OpenGL ES and GBM libraries at runtime, copies a supported
+single-plane RGB scanout on the selected GPU, then reads the snapshot into
+system memory. It is not tied to a GPU vendor; support and performance depend
+on the driver and framebuffer format. If the GPU backend is unavailable,
+kmsvnc tries CPU capture, which still needs a supported framebuffer layout.
+This option does not enable GPU video encoding or change VNC compression.
+See [Troubleshooting](TROUBLESHOOTING.md#gpu-readback-falls-back-or-does-not-help)
+for log checks.
 
 ### 4. Compression and performance
 
@@ -166,6 +178,9 @@ ZRLE is used only when advertised by the viewer. It is lossless at the
 negotiated RFB pixel format; converting a 10-bit framebuffer to 8-bit
 channels or requesting a lower-depth pixel format can reduce precision.
 The compression level is fixed, not an adaptive bitrate policy.
+Dirty-tile merging, batched writes and `TCP_NODELAY` are always enabled,
+with or without `--gpu-readback`. Each framebuffer update is flushed as soon
+as it is complete; no server or viewer setting is needed.
 For large desktops, try 15 FPS before raising the capture rate.
 A 5120×2160 32-bit frame occupies 42.19 MiB before compression; dynamic
 content may cost substantially more CPU and bandwidth than a static desktop.

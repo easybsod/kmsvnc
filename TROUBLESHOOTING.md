@@ -16,12 +16,25 @@ sudo "$(command -v kmsvnc)" --listen 127.0.0.1
   sudo setcap cap_sys_admin+ep $(which kmsvnc)
   ```
 
-## "Framebuffer has non-linear modifier"
+## "Framebuffer has unsupported modifier"
 
-The GPU is using a tiled/compressed framebuffer layout that cannot be read via mmap. This is common with Intel and AMD GPUs using modifiers like `I915_FORMAT_MOD_Y_TILED`. Possible workarounds:
+The CPU capture path does not recognize the scanout layout. While some tiled
+layouts are supported, arbitrary tiled or compressed layouts are not. Try
+`--gpu-readback` if the graphics driver can import the scanout. Otherwise,
+use a linear scanout if your compositor supports it, or select another DRM
+device with an active output.
 
-- Force the compositor to use a linear framebuffer (e.g., `KWIN_DRM_NO_MODIFIERS=1` for KDE)
-- Try a different DRM device with `--device /dev/dri/card1`
+## GPU readback falls back or does not help
+
+- Use `--log-level debug` and look for `Imported scanout for GPU readback`.
+  If `GPU readback unavailable; using CPU capture` appears, the GPU path has
+  been disabled for that capture session. Check the accompanying reason.
+- Verify the system EGL, OpenGL ES and GBM libraries are present and that the
+  selected DRM card has an active output. A software renderer is not used for
+  GPU readback. Some drivers cannot import their active scanout.
+- Compare with and without `--gpu-readback` using the same device, resolution,
+  FPS and compression level. Keep it off if it is unsupported or slower.
+  RFB rectangle merging and batched writes remain active either way.
 
 ## Black screen or "Capture failed" in logs
 
