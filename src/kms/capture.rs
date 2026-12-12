@@ -1,6 +1,7 @@
 use std::ffi::c_void;
 use std::fs;
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::AsFd;
+use std::os::unix::fs::MetadataExt;
 use std::ptr;
 
 use anyhow::{bail, Context, Result};
@@ -10,8 +11,6 @@ use rustix::mm::{self, MapFlags, ProtFlags};
 
 use super::card::Card;
 use super::pixel_format;
-
-use crate::frame_diff::DirtyTiles;
 
 fn exe_path() -> String {
     std::env::current_exe()
@@ -26,7 +25,6 @@ pub struct ActiveOutput {
     pub crtc_handle: crtc::Handle,
     pub width: u32,
     pub height: u32,
-    pub fb_handle: framebuffer::Handle,
 }
 
 /// Open the first DRI card that has connected outputs.
@@ -112,10 +110,9 @@ fn probe_outputs(card: &Card) -> Result<Vec<ActiveOutput>> {
             Some(m) => m,
             None => continue,
         };
-        let fb_h = match crtc_info.framebuffer() {
-            Some(h) => h,
-            None => continue,
-        };
+        if crtc_info.framebuffer().is_none() {
+            continue;
+        }
 
         let (w, h) = mode.size();
         outputs.push(ActiveOutput {
@@ -123,7 +120,6 @@ fn probe_outputs(card: &Card) -> Result<Vec<ActiveOutput>> {
             crtc_handle: crtc_h,
             width: w as u32,
             height: h as u32,
-            fb_handle: fb_h,
         });
     }
 
@@ -137,25 +133,22 @@ fn probe_outputs(card: &Card) -> Result<Vec<ActiveOutput>> {
 const MAX_CACHE_ENTRIES: usize = 4;
 
 struct CachedBuffer {
-    fb_key: u32,
-    gem_handle: drm::buffer::Handle,
+    identity: (u64, u64),
     ptr: *mut c_void,
     size: usize,
     format: DrmFourcc,
     pitch: u32,
-    _prime_fd: Option<OwnedFd>,
+    x_tiled: bool,
+    _prime_fd: fs::File,
 }
 
 pub struct Capturer {
     card: Card,
     crtc_handle: crtc::Handle,
-    default_fb: framebuffer::Handle,
     width: u32,
     height: u32,
     use_fb2: Option<bool>,
-    use_prime: Option<bool>,
     cache: Vec<CachedBuffer>,
-    last_fb_key: Option<u32>,
 }
 
 // SAFETY: The mmap pointers in CachedBuffer are read-only and their backing
@@ -166,343 +159,167 @@ impl Capturer {
     pub fn new(card: Card, output: &ActiveOutput) -> Self {
         Self {
             crtc_handle: output.crtc_handle,
-            default_fb: output.fb_handle,
             width: output.width,
             height: output.height,
             use_fb2: None,
-            use_prime: None,
             cache: Vec::new(),
-            last_fb_key: None,
             card,
         }
     }
 
-    /// Capture a frame into a caller-provided buffer.
-    /// Returns `true` if a new frame was captured, `false` if unchanged.
-    ///
-    /// When `dirty_tiles` is provided AND the buffer already contains a previous
-    /// frame (same size), uses incremental tile-by-tile copy for direct-copy
-    /// formats (XRGB8888/ARGB8888). Only changed tiles are copied and marked
-    /// dirty, avoiding the full-frame memcpy + separate memcmp.
-    pub fn capture_into(
-        &mut self,
-        dst: &mut Vec<u8>,
-        force: bool,
-        dirty_tiles: Option<&DirtyTiles>,
-    ) -> Result<bool> {
-        let crtc_info = self
-            .card
-            .get_crtc(self.crtc_handle)
-            .context("Failed to get CRTC")?;
-        let fb_handle = crtc_info.framebuffer().unwrap_or(self.default_fb);
-        let fb_key = u32::from(fb_handle);
+    pub fn capture(&mut self) -> Result<Vec<u8>> {
+        // A page flip can happen while we are copying a mapped framebuffer.
+        // Re-check the CRTC after the copy and retry if the scanout changed,
+        // so clients never receive a frame sampled across a flip boundary.
+        for _ in 0..3 {
+            let crtc_info = self
+                .card
+                .get_crtc(self.crtc_handle)
+                .context("Failed to get CRTC")?;
+            let mode = crtc_info.mode().context("CRTC has no active mode")?;
+            let (mode_width, mode_height) = mode.size();
+            if mode_width as u32 != self.width || mode_height as u32 != self.height {
+                bail!(
+                    "DISPLAY_MODE_CHANGED: {}x{} -> {}x{}",
+                    self.width,
+                    self.height,
+                    mode_width,
+                    mode_height
+                );
+            }
 
-        // Skip capture if fb_handle hasn't changed (same page-flip buffer)
-        if !force && self.last_fb_key == Some(fb_key) {
-            return Ok(false);
+            // Never fall back to the framebuffer that happened to be active when
+            // kmsvnc started. During the GDM -> user-session handoff the CRTC can
+            // temporarily have no framebuffer; showing the startup framebuffer in
+            // that window makes the remote view flash back to the greeter.
+            let fb_handle = crtc_info
+                .framebuffer()
+                .context("CRTC has no active framebuffer")?;
+            let frame = self.capture_framebuffer(fb_handle)?;
+
+            let verify = self
+                .card
+                .get_crtc(self.crtc_handle)
+                .context("Failed to verify CRTC after capture")?;
+            if verify.framebuffer() == Some(fb_handle) {
+                return Ok(frame);
+            }
         }
-        self.last_fb_key = Some(fb_key);
 
-        // Get the current GEM handle (the true identity of the buffer)
-        let current_gem = self.get_gem_handle(fb_handle)?;
+        bail!("CRTC framebuffer kept flipping during capture")
+    }
 
-        // Cache lookup by GEM handle — supports double/triple buffering where
-        // the same fb_handle maps to rotating GEM objects.
-        if let Some(idx) = self.cache.iter().position(|e| e.gem_handle == current_gem) {
-            // Update fb_key in case it changed (fb_handle recycling detection)
-            self.cache[idx].fb_key = fb_key;
-            let entry = &self.cache[idx];
-            let raw =
-                unsafe { std::slice::from_raw_parts(entry.ptr.cast::<u8>(), entry.size) };
-            return self.convert_or_incremental(dst, raw, entry.format, entry.pitch, dirty_tiles);
+    fn capture_framebuffer(&mut self, fb_handle: framebuffer::Handle) -> Result<Vec<u8>> {
+        // GETFB2 returns fresh GEM handles on every successful query. Close
+        // each unique handle even on validation or conversion errors. Neither
+        // FB IDs nor those transient handles are persistent buffer identities.
+        if self.use_fb2 != Some(false) {
+            match self.card.get_planar_framebuffer(fb_handle) {
+                Ok(info) => {
+                    self.use_fb2 = Some(true);
+                    let handles = info.buffers();
+                    let result = (|| {
+                        let gem = handles[0].context("No buffer handle in framebuffer")?;
+                        if handles[1..].iter().any(Option::is_some) || info.offsets()[0] != 0 {
+                            bail!("Unsupported multi-plane or nonzero-offset framebuffer");
+                        }
+                        if let Some(modifier) = info.modifier() {
+                            if modifier != DrmModifier::Linear && modifier != DrmModifier::I915_x_tiled {
+                                bail!("Framebuffer has unsupported modifier ({modifier:?})");
+                            }
+                        }
+                        if info.size().0 < self.width || info.size().1 < self.height {
+                            bail!("Framebuffer smaller than active mode");
+                        }
+                        self.capture_gem(gem, info.pitches()[0], info.pixel_format(),
+                            info.modifier() == Some(DrmModifier::I915_x_tiled))
+                    })();
+                    for (i, handle) in handles.iter().enumerate() {
+                        if let Some(h) = handle {
+                            if !handles[..i].contains(handle) {
+                                let _ = self.card.close_buffer(*h);
+                            }
+                        }
+                    }
+                    return result;
+                }
+                Err(e) if self.use_fb2 == Some(true) => return Err(e).context("GET_FB2 failed"),
+                Err(e) => tracing::debug!("GET_FB2 failed ({e}), trying GET_FB"),
+            }
         }
-
-        // Cache miss — map the buffer
-        let entry = self.map_buffer(fb_handle)?;
-        let raw = unsafe { std::slice::from_raw_parts(entry.ptr.cast::<u8>(), entry.size) };
-        let result = self.convert_full(dst, raw, entry.format, entry.pitch, dirty_tiles);
-
-        // Evict oldest entry if cache is full
-        if self.cache.len() >= MAX_CACHE_ENTRIES {
-            let evicted = self.cache.remove(0);
-            self.evict_entry(evicted);
-        }
-        self.cache.push(entry);
-
+        let info = self.card.get_framebuffer(fb_handle).context("GET_FB failed")?;
+        let gem = info.buffer().context("No buffer handle from GET_FB; CAP_SYS_ADMIN required")?;
+        let result = (|| {
+            let format = match (info.bpp(), info.depth()) {
+                (32, 24) => DrmFourcc::Xrgb8888,
+                (32, 32) => DrmFourcc::Argb8888,
+                (16, 16) => DrmFourcc::Rgb565,
+                _ => bail!("Unsupported framebuffer format"),
+            };
+            if info.size().0 < self.width || info.size().1 < self.height {
+                bail!("Framebuffer smaller than active mode");
+            }
+            self.capture_gem(gem, info.pitch(), format, false)
+        })();
+        let _ = self.card.close_buffer(gem);
+        self.use_fb2 = Some(false);
         result
     }
 
-    /// Try incremental copy if possible, otherwise fall back to full copy.
-    fn convert_or_incremental(
-        &self,
-        dst: &mut Vec<u8>,
-        raw: &[u8],
-        format: DrmFourcc,
-        pitch: u32,
-        dirty_tiles: Option<&DirtyTiles>,
-    ) -> Result<bool> {
-        let expected_size = (self.width * self.height * 4) as usize;
-
-        // Incremental path: direct-copy format + warm buffer + dirty_tiles available
-        if let Some(dt) = dirty_tiles {
-            if pixel_format::is_direct_copy(format) && dst.len() == expected_size {
-                let changed = pixel_format::copy_rows_incremental(
-                    dst, raw, self.width, self.height, pitch, dt,
-                );
-                return Ok(changed);
-            }
-        }
-
-        // Full copy fallback
-        self.convert_full(dst, raw, format, pitch, dirty_tiles)
-    }
-
-    /// Full pixel format conversion. Marks all tiles dirty.
-    fn convert_full(
-        &self,
-        dst: &mut Vec<u8>,
-        raw: &[u8],
-        format: DrmFourcc,
-        pitch: u32,
-        dirty_tiles: Option<&DirtyTiles>,
-    ) -> Result<bool> {
-        pixel_format::convert_to_bgra_into(dst, raw, self.width, self.height, pitch, format)
-            .map_err(|e| anyhow::anyhow!(e))?;
-        if let Some(dt) = dirty_tiles {
-            dt.set_all();
-        }
-        Ok(true)
-    }
-
-    /// Capture a frame. If `force` is true, always capture regardless of fb_handle.
-    pub fn capture(&mut self, force: bool) -> Result<Option<Vec<u8>>> {
-        let mut dst = Vec::new();
-        if self.capture_into(&mut dst, force, None)? {
-            Ok(Some(dst))
-        } else {
-            Ok(None)
-        }
-    }
-
-    /// Get the current GEM handle for a framebuffer, to detect fb_handle recycling.
-    fn get_gem_handle(&self, fb_handle: framebuffer::Handle) -> Result<drm::buffer::Handle> {
-        match self.use_fb2 {
-            Some(true) | None => {
-                if let Ok(info) = self.card.get_planar_framebuffer(fb_handle) {
-                    if let Some(gem) = info.buffers()[0] {
-                        return Ok(gem);
-                    }
-                }
-                if self.use_fb2 == Some(true) {
-                    bail!("GET_FB2 failed for gem handle query");
-                }
-            }
-            Some(false) => {}
-        }
-        let info = self
-            .card
-            .get_framebuffer(fb_handle)
-            .context("GET_FB failed for gem handle query")?;
-        info.buffer().context("No buffer handle from GET_FB")
-    }
-
-    fn map_buffer(&mut self, fb_handle: framebuffer::Handle) -> Result<CachedBuffer> {
-        // Try FB2 first (gives pixel format), latch choice after first success/failure
-        match self.use_fb2 {
-            Some(true) | None => match self.map_fb2(fb_handle) {
-                Ok(entry) => {
-                    self.use_fb2 = Some(true);
-                    return Ok(entry);
-                }
-                Err(e) => {
-                    if self.use_fb2 == Some(true) {
-                        return Err(e);
-                    }
-                    tracing::debug!("GET_FB2 failed ({e}), trying GET_FB");
-                }
-            },
-            Some(false) => {}
-        }
-
-        let entry = self.map_fb1(fb_handle)?;
-        self.use_fb2 = Some(false);
-        Ok(entry)
-    }
-
-    fn map_fb2(&mut self, fb_handle: framebuffer::Handle) -> Result<CachedBuffer> {
-        let info = self
-            .card
-            .get_planar_framebuffer(fb_handle)
-            .context("GET_FB2 failed")?;
-
-        if let Some(modifier) = info.modifier() {
-            if modifier != DrmModifier::Linear {
-                bail!(
-                    "Framebuffer has non-linear modifier ({modifier:?}); \
-                     tiled buffers cannot be read via mmap"
-                );
-            }
-        }
-
-        let gem_handle = info.buffers()[0].context("No buffer handle in framebuffer")?;
-        let pitch = info.pitches()[0];
-        let format = info.pixel_format();
-        tracing::debug!(
-            "FB2: format={format:?}, pitch={pitch}, modifier={:?}",
-            info.modifier()
-        );
-
-        self.map_gem_cached(fb_handle, gem_handle, pitch, format)
-    }
-
-    fn map_fb1(&mut self, fb_handle: framebuffer::Handle) -> Result<CachedBuffer> {
-        let info = self
-            .card
-            .get_framebuffer(fb_handle)
-            .context("GET_FB failed")?;
-
-        let gem_handle = info.buffer().with_context(|| {
-            format!(
-                "No buffer handle from GET_FB. \
-                 CAP_SYS_ADMIN is required (try: sudo setcap cap_sys_admin+ep {})",
-                exe_path()
-            )
-        })?;
-
-        let pitch = info.pitch();
-        let bpp = info.bpp();
-        let depth = info.depth();
-
-        let format = match (bpp, depth) {
-            (32, 24) => DrmFourcc::Xrgb8888,
-            (32, 32) => DrmFourcc::Argb8888,
-            (16, 16) => DrmFourcc::Rgb565,
-            _ => bail!("Unsupported framebuffer format: {bpp}bpp depth={depth}"),
+    fn capture_gem(&mut self, gem: drm::buffer::Handle, pitch: u32,
+        format: DrmFourcc, x_tiled: bool) -> Result<Vec<u8>> {
+        let bytes_per_pixel = match format {
+            DrmFourcc::Rgb565 => 2,
+            DrmFourcc::Xrgb8888 | DrmFourcc::Argb8888 | DrmFourcc::Xbgr8888 | DrmFourcc::Abgr8888 | DrmFourcc::Xrgb2101010 => 4,
+            _ => bail!("Unsupported framebuffer format: {format:?}"),
         };
-
-        self.map_gem_cached(fb_handle, gem_handle, pitch, format)
-    }
-
-    fn map_gem_cached(
-        &mut self,
-        fb_handle: framebuffer::Handle,
-        gem_handle: drm::buffer::Handle,
-        pitch: u32,
-        format: DrmFourcc,
-    ) -> Result<CachedBuffer> {
-        let size = (self.height as usize) * (pitch as usize);
-        let fb_key = u32::from(fb_handle);
-
-        // Try PRIME first, latch choice after first success/failure
-        match self.use_prime {
-            Some(true) | None => {
-                match self.map_prime_cached(fb_key, gem_handle, size, format, pitch) {
-                    Ok(entry) => {
-                        self.use_prime = Some(true);
-                        return Ok(entry);
-                    }
-                    Err(e) => {
-                        if self.use_prime == Some(true) {
-                            return Err(e);
-                        }
-                        tracing::debug!("PRIME mmap failed ({e}), trying dumb buffer mmap");
-                    }
+        if self.width.checked_mul(bytes_per_pixel).is_none_or(|n| n > pitch) {
+            bail!("Framebuffer pitch is smaller than active row");
+        }
+        let rows = if x_tiled { (self.height as usize).div_ceil(8) * 8 } else { self.height as usize };
+        let size = rows.checked_mul(pitch as usize).context("Framebuffer mapping size overflow")?;
+        if size == 0 { bail!("Empty framebuffer"); }
+        // The held DMA-BUF file prevents its inode identity being recycled.
+        // Metadata is also compared, because a buffer may be reused with a
+        // different framebuffer layout.
+        if let Ok(fd) = self.card.buffer_to_prime_fd(gem, drm::RDWR) {
+            let file = fs::File::from(fd);
+            if let Ok(meta) = file.metadata() {
+                let identity = (meta.dev(), meta.ino());
+                if let Some(entry) = self.cache.iter().find(|e| e.identity == identity
+                    && e.size == size && e.pitch == pitch && e.format == format && e.x_tiled == x_tiled) {
+                    return self.convert_mapping(entry.ptr, size, pitch, format, x_tiled);
+                }
+                if let Ok(ptr) = unsafe { mm::mmap(ptr::null_mut(), size, ProtFlags::READ,
+                    MapFlags::SHARED, &file, 0) } {
+                    let entry = CachedBuffer { identity, ptr, size, pitch, format, x_tiled, _prime_fd: file };
+                    let result = self.convert_mapping(entry.ptr, size, pitch, format, x_tiled);
+                    if self.cache.len() >= MAX_CACHE_ENTRIES { self.cache.remove(0); }
+                    self.cache.push(entry);
+                    return result;
                 }
             }
-            Some(false) => {}
         }
-
-        let entry = self.map_dumb_cached(fb_key, gem_handle, size, format, pitch)?;
-        self.use_prime = Some(false);
-        Ok(entry)
+        // Without a persistent DMA-BUF identity, don't reuse an old mapping.
+        let map = drm_ffi::mode::dumbbuffer::map(self.card.as_fd(), u32::from(gem), 0, 0)
+            .context("DRM_IOCTL_MODE_MAP_DUMB failed")?;
+        let ptr = unsafe { mm::mmap(ptr::null_mut(), size, ProtFlags::READ, MapFlags::SHARED,
+            self.card.as_fd(), map.offset).context("dumb buffer mmap failed")? };
+        let result = self.convert_mapping(ptr, size, pitch, format, x_tiled);
+        unsafe { let _ = mm::munmap(ptr, size); }
+        result
     }
 
-    fn map_prime_cached(
-        &self,
-        fb_key: u32,
-        gem_handle: drm::buffer::Handle,
-        size: usize,
-        format: DrmFourcc,
-        pitch: u32,
-    ) -> Result<CachedBuffer> {
-        let prime_fd: OwnedFd = self
-            .card
-            .buffer_to_prime_fd(gem_handle, drm::RDWR)
-            .context("PRIME export failed")?;
-
-        let ptr = unsafe {
-            mm::mmap(
-                ptr::null_mut(),
-                size,
-                ProtFlags::READ,
-                MapFlags::SHARED,
-                &prime_fd,
-                0,
-            )
-            .context("PRIME mmap failed")?
-        };
-
-        Ok(CachedBuffer {
-            fb_key,
-            gem_handle,
-            ptr,
-            size,
-            format,
-            pitch,
-            _prime_fd: Some(prime_fd),
-        })
-    }
-
-    fn map_dumb_cached(
-        &self,
-        fb_key: u32,
-        gem_handle: drm::buffer::Handle,
-        size: usize,
-        format: DrmFourcc,
-        pitch: u32,
-    ) -> Result<CachedBuffer> {
-        let map_result =
-            drm_ffi::mode::dumbbuffer::map(self.card.as_fd(), u32::from(gem_handle), 0, 0)
-                .context("DRM_IOCTL_MODE_MAP_DUMB failed")?;
-
-        let ptr = unsafe {
-            mm::mmap(
-                ptr::null_mut(),
-                size,
-                ProtFlags::READ,
-                MapFlags::SHARED,
-                self.card.as_fd(),
-                map_result.offset,
-            )
-            .context("dumb buffer mmap failed")?
-        };
-
-        Ok(CachedBuffer {
-            fb_key,
-            gem_handle,
-            ptr,
-            size,
-            format,
-            pitch,
-            _prime_fd: None,
-        })
-    }
-
-    fn evict_entry(&self, entry: CachedBuffer) {
-        unsafe {
-            let _ = mm::munmap(entry.ptr, entry.size);
-        }
-        let _ = self.card.close_buffer(entry.gem_handle);
+    fn convert_mapping(&self, ptr: *mut c_void, size: usize, pitch: u32,
+        format: DrmFourcc, x_tiled: bool) -> Result<Vec<u8>> {
+        let raw = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), size) };
+        pixel_format::convert_to_bgra(raw, self.width, self.height, pitch, format, x_tiled)
+            .map_err(|e| anyhow::anyhow!(e))
     }
 }
 
-impl Drop for Capturer {
+impl Drop for CachedBuffer {
     fn drop(&mut self) {
-        for entry in self.cache.drain(..) {
-            unsafe {
-                let _ = mm::munmap(entry.ptr, entry.size);
-            }
-            let _ = self.card.close_buffer(entry.gem_handle);
-        }
+        unsafe { let _ = mm::munmap(self.ptr, self.size); }
     }
 }

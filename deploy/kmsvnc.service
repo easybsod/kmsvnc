@@ -1,0 +1,16 @@
+[Unit]
+Description=KMS framebuffer VNC server (loopback only)
+After=local-fs.target display-manager.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/kmsvnc --listen 127.0.0.1 --port 5900 --fps 30 --log-level info
+Restart=on-failure
+RestartSec=5s
+User=root
+StandardOutput=journal
+SyslogLevelPrefix=yes
+
+[Install]
+WantedBy=graphical.target

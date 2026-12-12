@@ -2,11 +2,11 @@ mod config;
 mod frame_diff;
 mod input;
 mod kms;
+mod logging;
 mod vnc;
 
 use std::fs;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc as std_mpsc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -16,16 +16,12 @@ use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 
 use config::Config;
-use frame_diff::DirtyTiles;
 use kms::capture;
 use kms::fbdev::FbdevCapture;
 use vnc::server::{self, InputEvent};
 
-/// A boxed capture function: writes one BGRA frame into the provided buffer.
-/// Returns `true` if a new frame was captured, `false` if unchanged.
-/// `dirty_tiles` is provided for incremental tile-level capture.
-type CaptureFn =
-    Box<dyn FnMut(bool, &mut Vec<u8>, Option<&DirtyTiles>) -> Result<bool> + Send>;
+/// A boxed capture function: each call returns one BGRA frame.
+type CaptureFn = Box<dyn FnMut() -> Result<Vec<u8>> + Send>;
 
 /// Try to set up DRM capture for a specific card path.
 fn try_drm_capture(path: &str) -> Result<(u32, u32, Vec<u8>, CaptureFn)> {
@@ -35,11 +31,8 @@ fn try_drm_capture(path: &str) -> Result<(u32, u32, Vec<u8>, CaptureFn)> {
     let height = output.height;
     tracing::info!("Output: {} ({}x{})", output.connector_name, width, height);
     let mut capturer = capture::Capturer::new(card, output);
-    let initial_data = capturer
-        .capture(true)?
-        .expect("first capture must produce a frame");
-    let capture_fn: CaptureFn =
-        Box::new(move |force, dst, dt| capturer.capture_into(dst, force, dt));
+    let initial_data = capturer.capture()?;
+    let capture_fn: CaptureFn = Box::new(move || capturer.capture());
     Ok((width, height, initial_data, capture_fn))
 }
 
@@ -49,10 +42,7 @@ fn try_fbdev_capture(path: &str) -> Result<(u32, u32, Vec<u8>, CaptureFn)> {
     let width = fbdev.width();
     let height = fbdev.height();
     let initial_data = fbdev.capture_frame()?;
-    let capture_fn: CaptureFn = Box::new(move |_force, dst, _dt| {
-        fbdev.capture_frame_into(dst)?;
-        Ok(true)
-    });
+    let capture_fn: CaptureFn = Box::new(move || fbdev.capture_frame());
     Ok((width, height, initial_data, capture_fn))
 }
 
@@ -82,11 +72,8 @@ fn setup_capture(config: &Config) -> Result<(u32, u32, Vec<u8>, CaptureFn)> {
             let height = output.height;
             tracing::info!("Output: {} ({}x{})", output.connector_name, width, height);
             let mut capturer = capture::Capturer::new(card, output);
-            let initial_data = capturer
-                .capture(true)?
-                .expect("first capture must produce a frame");
-            let capture_fn: CaptureFn =
-                Box::new(move |force, dst, dt| capturer.capture_into(dst, force, dt));
+            let initial_data = capturer.capture()?;
+            let capture_fn: CaptureFn = Box::new(move || capturer.capture());
             return Ok((width, height, initial_data, capture_fn));
         }
         Err(drm_err) => {
@@ -126,23 +113,26 @@ fn setup_capture(config: &Config) -> Result<(u32, u32, Vec<u8>, CaptureFn)> {
 }
 
 #[tokio::main]
-async fn main() -> Result<()> {
-    tracing_subscriber::fmt::init();
-
+async fn main() -> std::process::ExitCode {
     let config = Config::parse();
+    logging::init(config.log_level);
 
+    match run(config).await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            tracing::error!("Fatal error: {error:#}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(config: Config) -> Result<()> {
     check_permissions();
 
     let (width, height, initial_data, capture_fn) = setup_capture(&config)?;
 
-    // Shared dirty tile accumulator between capture thread and VNC server
-    let dirty_tiles = Arc::new(DirtyTiles::new(width, height));
-
     // Frame channel: latest full BGRA buffer
     let (frame_tx, frame_rx) = watch::channel(Arc::new(initial_data));
-
-    // Capture request channel: VNC clients signal when they need a frame
-    let (capture_req_tx, capture_req_rx) = std_mpsc::channel::<()>();
 
     // Input event channel
     let (input_tx, mut input_rx) = mpsc::channel::<InputEvent>(256);
@@ -151,25 +141,28 @@ async fn main() -> Result<()> {
     let shutdown = Arc::new(AtomicBool::new(false));
     let shutdown_capture = shutdown.clone();
 
-    let fps = config.fps;
-    let dirty_tiles_capture = dirty_tiles.clone();
-
-    // Spawn capture loop (on-demand, driven by client requests)
+    // Count active connections, including handshakes. A drop guard also
+    // releases the count on aborted or failed client tasks.
+    let clients = Arc::new(AtomicUsize::new(0));
+    let capture_clients = clients.clone();
+    // Spawn capture loop
+    let fps = config.fps.max(1);
     let capture_handle = tokio::task::spawn_blocking(move || {
-        capture_loop(
-            capture_fn,
-            frame_tx,
-            capture_req_rx,
-            shutdown_capture,
-            fps,
-            dirty_tiles_capture,
-        )
+        capture_loop(capture_fn, frame_tx, fps, shutdown_capture, capture_clients)
     });
 
     // Spawn input handler
-    let input_handle = tokio::spawn(async move { input_loop(&mut input_rx, width, height).await });
+    let no_input = config.no_input;
+    let input_handle = tokio::spawn(async move {
+        if no_input {
+            while input_rx.recv().await.is_some() {}
+        } else {
+            input_loop(&mut input_rx, width, height).await;
+        }
+    });
 
     // Share password across client tasks
+    let compression_level = u32::try_from(config.compression_level).ok();
     let password = Arc::new(config.password);
 
     // VNC server listen loop
@@ -193,14 +186,14 @@ async fn main() -> Result<()> {
                 let (stream, peer) = accept?;
                 tracing::info!("VNC client connected: {peer}");
                 let frame_rx = frame_rx.clone();
-                let capture_req_tx = capture_req_tx.clone();
                 let input_tx = input_tx.clone();
                 let password = password.clone();
-                let dirty_tiles = dirty_tiles.clone();
                 let w = width as u16;
                 let h = height as u16;
+                let client = ClientGuard::new(clients.clone());
                 tokio::spawn(async move {
-                    if let Err(e) = server::handle_client(stream, w, h, frame_rx, capture_req_tx, input_tx, password.as_deref(), dirty_tiles).await {
+                    let _client = client;
+                    if let Err(e) = server::handle_client(stream, w, h, frame_rx, input_tx, password.as_deref(), compression_level).await {
                         tracing::info!("Client {peer} disconnected: {e}");
                     }
                 });
@@ -220,176 +213,74 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-/// Adaptive capture mode: switches between on-demand and polling based on request frequency.
-enum CaptureMode {
-    /// Wait for explicit capture requests; always force-capture to ensure fresh frames.
-    OnDemand,
-    /// Actively poll at the given interval; skip unchanged frames to save CPU.
-    Polling { interval: Duration },
+struct ClientGuard(Arc<AtomicUsize>);
+impl ClientGuard {
+    fn new(clients: Arc<AtomicUsize>) -> Self {
+        clients.fetch_add(1, Ordering::Relaxed);
+        Self(clients)
+    }
+}
+impl Drop for ClientGuard {
+    fn drop(&mut self) { self.0.fetch_sub(1, Ordering::Relaxed); }
 }
 
 fn capture_loop(
     mut capture_fn: CaptureFn,
     frame_tx: watch::Sender<Arc<Vec<u8>>>,
-    capture_req_rx: std_mpsc::Receiver<()>,
-    shutdown: Arc<AtomicBool>,
     fps: u32,
-    dirty_tiles: Arc<DirtyTiles>,
+    shutdown: Arc<AtomicBool>,
+    clients: Arc<AtomicUsize>,
 ) {
-    let poll_interval = Duration::from_millis(1000 / fps.max(1) as u64);
-    let mut mode = CaptureMode::OnDemand;
-    let mut last_request_time: Option<Instant> = None;
-    let mut fast_request_count = 0u32;
-
-    // Buffer pool: try to reuse the Vec from the previous Arc
-    let mut reuse_buf: Option<Vec<u8>> = None;
-
-    // Idle backoff: reduce capture rate when screen content is unchanged.
-    // Consecutive unchanged captures increase idle_streak; any change resets it.
-    let mut idle_streak = 0u32;
+    let frame_interval = Duration::from_micros(1_000_000 / fps as u64);
 
     loop {
-        let timeout = match mode {
-            CaptureMode::OnDemand => Duration::from_millis(100),
-            CaptureMode::Polling { interval } => {
-                // Exponential backoff when idle: double interval every 5 unchanged
-                // captures, up to 4x the base interval.
-                let shift = (idle_streak / 5).min(2);
-                interval * (1 << shift)
-            }
-        };
+        if shutdown.load(Ordering::Relaxed) {
+            tracing::debug!("Capture loop shutting down");
+            break;
+        }
 
-        match capture_req_rx.recv_timeout(timeout) {
-            Ok(()) => {
-                // Check request interval to detect high-frequency clients
-                let now = Instant::now();
-                if let Some(last) = last_request_time {
-                    if now.duration_since(last) < Duration::from_millis(100) {
-                        fast_request_count += 1;
-                        if fast_request_count >= 3 {
-                            if matches!(mode, CaptureMode::OnDemand) {
-                                tracing::debug!("Switching to polling mode ({}fps)", fps);
-                            }
-                            mode = CaptureMode::Polling {
-                                interval: poll_interval,
-                            };
-                        }
-                    } else {
-                        fast_request_count = 0;
-                    }
-                }
-                last_request_time = Some(now);
+        if clients.load(Ordering::Relaxed) == 0 {
+            // Keep the latency bound to one normal capture interval on connect.
+            std::thread::sleep(frame_interval.min(Duration::from_millis(50)));
+            continue;
+        }
+        let start = Instant::now();
 
-                // Drain any additional queued requests (coalesce)
-                while capture_req_rx.try_recv().is_ok() {}
-
-                match mode {
-                    CaptureMode::OnDemand => {
-                        // On-demand: capture immediately on each client request
-                        do_capture(
-                            &mut capture_fn,
-                            &frame_tx,
-                            false,
-                            &mut reuse_buf,
-                            &dirty_tiles,
-                        );
-                    }
-                    CaptureMode::Polling { .. } => {
-                        // Polling: timer drives captures — don't capture here.
-                        // The VNC server will get the response on the next timer tick.
-                        // This prevents double-captures (timer + request) which
-                        // effectively doubled the capture rate.
-                    }
+        match capture_fn() {
+            Ok(data) => {
+                // Send full frame; receivers do their own diffing
+                if frame_tx.send(Arc::new(data)).is_err() {
+                    break; // All receivers dropped
                 }
             }
-            Err(std_mpsc::RecvTimeoutError::Timeout) => {
-                match mode {
-                    CaptureMode::Polling { .. } => {
-                        // Check if we should switch back to on-demand
-                        if let Some(last) = last_request_time {
-                            if Instant::now().duration_since(last) > Duration::from_millis(500) {
-                                tracing::debug!("Switching to on-demand mode");
-                                mode = CaptureMode::OnDemand;
-                                fast_request_count = 0;
-                                idle_streak = 0;
-                            } else {
-                                // Timer-driven capture with idle backoff
-                                let changed = do_capture(
-                                    &mut capture_fn,
-                                    &frame_tx,
-                                    false,
-                                    &mut reuse_buf,
-                                    &dirty_tiles,
-                                );
-                                if changed {
-                                    idle_streak = 0;
-                                } else {
-                                    idle_streak = idle_streak.saturating_add(1);
-                                }
-                            }
-                        }
-                    }
-                    CaptureMode::OnDemand => {
-                        // Just check for shutdown
-                        if shutdown.load(Ordering::Relaxed) {
-                            tracing::debug!("Capture loop shutting down");
-                            break;
-                        }
-                    }
+            Err(e) => {
+                let message = e.to_string();
+                if message.starts_with("DISPLAY_MODE_CHANGED:") {
+                    tracing::warn!("{message}; restarting kmsvnc to renegotiate framebuffer size");
+                    std::process::exit(75);
                 }
-            }
-            Err(std_mpsc::RecvTimeoutError::Disconnected) => {
-                tracing::debug!("Capture request channel closed");
-                break;
-            }
-        }
-    }
-}
 
-/// Perform a capture and send the result if a new frame was obtained.
-/// Returns `true` if the frame content actually changed.
-fn do_capture(
-    capture_fn: &mut CaptureFn,
-    frame_tx: &watch::Sender<Arc<Vec<u8>>>,
-    force: bool,
-    reuse_buf: &mut Option<Vec<u8>>,
-    dirty_tiles: &DirtyTiles,
-) -> bool {
-    // Try to reclaim the buffer from the previous Arc (if refcount == 1)
-    let mut buf = reuse_buf.take().unwrap_or_default();
-
-    match capture_fn(force, &mut buf, Some(dirty_tiles)) {
-        Ok(true) => {
-            let new_arc = Arc::new(buf);
-            let old_arc = frame_tx.send_replace(new_arc);
-            // Try to reclaim the old buffer for next frame
-            if let Ok(old_vec) = Arc::try_unwrap(old_arc) {
-                *reuse_buf = Some(old_vec);
+                tracing::warn!("Capture failed: {e}");
+                // Keep the last good frame during transient CRTC handoffs.
+                // Do not publish the startup framebuffer again, or the remote
+                // viewer can flash back to the GDM greeter during login.
+                frame_tx.send_modify(|_| {});
             }
-            true
         }
-        Ok(false) => {
-            // Frame unchanged — notify VNC server to unblock changed().await
-            // (no dirty tiles set, so server sends empty FramebufferUpdate)
-            frame_tx.send_modify(|_| {});
-            *reuse_buf = Some(buf);
-            false
-        }
-        Err(e) => {
-            tracing::warn!("Capture failed: {e}");
-            // Keep buf for next attempt
-            *reuse_buf = Some(buf);
-            false
+
+        let elapsed = start.elapsed();
+        if elapsed < frame_interval {
+            std::thread::sleep(frame_interval - elapsed);
         }
     }
 }
 
 async fn input_loop(input_rx: &mut mpsc::Receiver<InputEvent>, width: u32, height: u32) {
-    let mut touch = match input::touch::VirtualTouchscreen::new(width, height) {
-        Ok(t) => Some(t),
+    let mut mouse = match input::mouse::VirtualMouse::new(width, height) {
+        Ok(m) => Some(m),
         Err(e) => {
-            tracing::warn!("Failed to create virtual touchscreen: {e}");
-            tracing::warn!("Touch input will be disabled");
+            tracing::warn!("Failed to create virtual pointer: {e}");
+            tracing::warn!("Pointer input will be disabled");
             None
         }
     };
@@ -406,9 +297,9 @@ async fn input_loop(input_rx: &mut mpsc::Receiver<InputEvent>, width: u32, heigh
     while let Some(event) = input_rx.recv().await {
         match event {
             InputEvent::Pointer { button_mask, x, y } => {
-                if let Some(ref mut t) = touch {
-                    if let Err(e) = t.handle_pointer(button_mask, x, y) {
-                        tracing::warn!("Touch event error: {e}");
+                if let Some(ref mut m) = mouse {
+                    if let Err(e) = m.handle_pointer(button_mask, x, y) {
+                        tracing::warn!("Pointer event error: {e}");
                     }
                 }
             }

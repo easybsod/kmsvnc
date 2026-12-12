@@ -5,7 +5,7 @@
 `sudo` uses a restricted `secure_path` that typically doesn't include `~/.cargo/bin`. Use `$(which kmsvnc)` to resolve the full path before passing it to sudo:
 
 ```bash
-sudo $(which kmsvnc)
+sudo "$(command -v kmsvnc)" --listen 127.0.0.1
 ```
 
 ## "No DRI card with active outputs found"
@@ -25,10 +25,10 @@ The GPU is using a tiled/compressed framebuffer layout that cannot be read via m
 
 ## Black screen or "Capture failed" in logs
 
-- The CRTC's framebuffer may have changed format or become inaccessible. Run with `RUST_LOG=debug` to see the detected DRM format and modifier.
+- The CRTC's framebuffer may have changed format or become inaccessible. Run with `--log-level debug` to see the detected DRM format and modifier.
 - If using NVIDIA proprietary drivers, KMS capture may not be supported. Use `nouveau` or a different GPU.
 
-## Touch/keyboard input not working
+## Mouse/keyboard input not working
 
 - Check that `/dev/uinput` exists: `ls -l /dev/uinput`. If missing, load the module:
   ```bash
@@ -39,18 +39,23 @@ The GPU is using a tiled/compressed framebuffer layout that cannot be read via m
   sudo usermod -aG input $USER
   ```
   Re-login is required after adding the group.
-- Verify the virtual devices were created: `evtest` should list `kmsvnc-touch` and `kmsvnc-keyboard`.
+- Verify the virtual devices were created: `libinput list-devices` should list `kmsvnc-pointer` with `Capabilities: pointer` and `kmsvnc-keyboard` with `Capabilities: keyboard`.
+- Both devices should be attached to `seat0`; check with `loginctl seat-status seat0`.
+
+## GDM/GNOME cannot start while kmsvnc is running
+
+The primary DRM node automatically grants DRM master to the first opener. kmsvnc releases that master lock immediately after probing the active output, allowing GDM/Mutter to take ownership while kmsvnc keeps privileged read access to the framebuffer. If GNOME still reports `Failed to open gpu ... EBUSY`, verify you are running a build that logs `Released DRM master on /dev/dri/card*` when kmsvnc starts before GDM.
 
 ## "PRIME export failed" / dumb buffer fallback
 
-Some DRM drivers (e.g., `simpledrm`, `vkms`) don't support PRIME fd export. kmsvnc automatically falls back to dumb buffer mmap in this case. Run with `RUST_LOG=debug` to see which path is used.
+Some DRM drivers (e.g., `simpledrm`, `vkms`) don't support PRIME fd export. kmsvnc automatically falls back to dumb buffer mmap in this case. Run with `--log-level debug` to see which path is used.
 
 ## Using fbdev instead of DRM
 
 If DRM is unavailable (no `/dev/dri/card*` devices, or no GPU driver loaded), kmsvnc falls back to the Linux framebuffer device (`/dev/fb0`). You can also force fbdev explicitly:
 
 ```bash
-sudo kmsvnc --device /dev/fb0
+sudo kmsvnc --device /dev/fb0 --listen 127.0.0.1
 ```
 
 Note: fbdev does not require `CAP_SYS_ADMIN`, but the device file must be readable.
@@ -60,9 +65,26 @@ Note: fbdev does not require `CAP_SYS_ADMIN`, but the device file must be readab
 Another process is using port 5900. Either stop it or use a different port:
 
 ```bash
-kmsvnc --port 5901
+kmsvnc --port 5901 --listen 127.0.0.1
 ```
 
 ## Wrong colors in VNC viewer
 
-Run with `RUST_LOG=info` and check the "Client SetPixelFormat" log line. The server should convert pixels to the client's requested format automatically. If colors are still wrong, the DRM framebuffer may be in an unsupported format — check the `FB2: format=...` debug log.
+Run with `--log-level info` and check the "Client SetPixelFormat" log line. The server should convert pixels to the client's requested format automatically. If colors are still wrong, the DRM framebuffer may be in an unsupported format — check the `FB2: format=...` debug log.
+
+## Resolution changes and transient page flips
+
+A DRM mode-size change causes the current process to exit with status 75.
+A supervisor such as the example systemd unit restarts it; reconnect the VNC
+client to negotiate the new size. With no clients, capture is suspended, so
+mode changes may only be detected on the next connection. A transient page
+flip race keeps the previous good frame instead of sending a startup image.
+Repeated capture failures warrant investigation.
+
+## Network access
+
+The downstream default is loopback-only. For remote access use SSH port
+forwarding or an authenticated, encrypted gateway. RFB authentication is
+legacy DES challenge-response (only the first eight password bytes matter);
+it does not encrypt the session. Do not expose the service directly to the
+Internet. Treat CAP_SYS_ADMIN, uinput access, and root as highly privileged.

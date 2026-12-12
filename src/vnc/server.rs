@@ -4,11 +4,12 @@ use anyhow::{bail, Context, Result};
 use cipher::{BlockEncrypt, KeyInit};
 use des::Des;
 use rand::Rng;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufWriter};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 
-use crate::frame_diff::{self, DirtyTiles};
+use crate::frame_diff;
+use super::zrle;
 
 /// Input event forwarded from VNC client to the input subsystem.
 #[derive(Debug, Clone)]
@@ -17,10 +18,22 @@ pub enum InputEvent {
     Key { down: bool, keysym: u32 },
 }
 
+/// A dirty rectangle to send to the client.
+#[derive(Clone)]
+pub struct Rect {
+    pub x: u16,
+    pub y: u16,
+    pub width: u16,
+    pub height: u16,
+    /// BGRA pixel data for this rectangle, row-major.
+    pub data: Vec<u8>,
+}
+
 /// Client-negotiated pixel format.
 #[derive(Clone, Debug)]
 struct ClientPixelFormat {
     bpp: u8,
+    depth: u8,
     big_endian: bool,
     red_max: u16,
     green_max: u16,
@@ -35,6 +48,7 @@ impl ClientPixelFormat {
     fn server_default() -> Self {
         Self {
             bpp: 32,
+            depth: 24,
             big_endian: false,
             red_max: 255,
             green_max: 255,
@@ -48,7 +62,7 @@ impl ClientPixelFormat {
     fn from_bytes(buf: &[u8]) -> Self {
         Self {
             bpp: buf[0],
-            // buf[1] = depth, buf[3] = true-colour (we assume true-colour)
+            depth: buf[1],
             big_endian: buf[2] != 0,
             red_max: u16::from_be_bytes([buf[4], buf[5]]),
             green_max: u16::from_be_bytes([buf[6], buf[7]]),
@@ -57,6 +71,38 @@ impl ClientPixelFormat {
             green_shift: buf[11],
             blue_shift: buf[12],
         }
+    }
+
+    fn valid(&self) -> bool {
+        if !matches!(self.bpp, 8 | 16 | 32) || self.depth == 0 || self.depth > self.bpp {
+            return false;
+        }
+        let mut used = 0u64;
+        for (max, shift) in [(self.red_max, self.red_shift), (self.green_max, self.green_shift), (self.blue_max, self.blue_shift)] {
+            if max == 0 || !(u32::from(max) + 1).is_power_of_two() || shift >= self.bpp {
+                return false;
+            }
+            let mask = u64::from(max) << shift;
+            if mask >= (1u64 << self.bpp) || mask & used != 0 { return false; }
+            used |= mask;
+        }
+        used.count_ones() <= u32::from(self.depth)
+    }
+
+    fn cpixel(&self) -> std::ops::Range<usize> {
+        let bpp = usize::from(self.bpp / 8);
+        if self.bpp == 32 && self.depth <= 24 {
+            let mask = (u32::from(self.red_max) << self.red_shift)
+                | (u32::from(self.green_max) << self.green_shift)
+                | (u32::from(self.blue_max) << self.blue_shift);
+            if mask & 0xff000000 == 0 {
+                return if self.big_endian { 1..4 } else { 0..3 };
+            }
+            if mask & 0x000000ff == 0 {
+                return if self.big_endian { 0..3 } else { 1..4 };
+            }
+        }
+        0..bpp
     }
 
     fn matches_server_default(&self) -> bool {
@@ -71,19 +117,17 @@ impl ClientPixelFormat {
     }
 }
 
-/// Convert one row of BGRA pixel data to the client's requested pixel format.
-/// Reuses `out` buffer to avoid per-row allocation.
-fn convert_row_into(bgra_row: &[u8], pf: &ClientPixelFormat, out: &mut Vec<u8>) {
+/// Convert BGRA pixel data to the client's requested pixel format.
+fn convert_pixels(bgra: &[u8], pf: &ClientPixelFormat) -> Vec<u8> {
     let bytes_pp = (pf.bpp / 8) as usize;
-    let num_pixels = bgra_row.len() / 4;
-    out.clear();
-    out.reserve(num_pixels * bytes_pp);
+    let num_pixels = bgra.len() / 4;
+    let mut out = Vec::with_capacity(num_pixels * bytes_pp);
 
     for i in 0..num_pixels {
         let off = i * 4;
-        let b = bgra_row[off] as u32;
-        let g = bgra_row[off + 1] as u32;
-        let r = bgra_row[off + 2] as u32;
+        let b = bgra[off] as u32;
+        let g = bgra[off + 1] as u32;
+        let r = bgra[off + 2] as u32;
 
         let rs = if pf.red_max == 255 {
             r
@@ -122,10 +166,13 @@ fn convert_row_into(bgra_row: &[u8], pf: &ClientPixelFormat, out: &mut Vec<u8>) 
                 out.push(pixel as u8);
             }
             _ => {
+                // Shouldn't happen with standard VNC clients
                 out.extend_from_slice(&{ pixel }.to_le_bytes()[..bytes_pp]);
             }
         }
     }
+
+    out
 }
 
 /// Server-side pixel format: 32bpp, depth 24, little-endian,
@@ -199,10 +246,9 @@ pub async fn handle_client(
     width: u16,
     height: u16,
     mut frame_rx: watch::Receiver<Arc<Vec<u8>>>,
-    capture_req_tx: std::sync::mpsc::Sender<()>,
     input_tx: mpsc::Sender<InputEvent>,
     password: Option<&str>,
-    dirty_tiles: Arc<DirtyTiles>,
+    compression_level: Option<u32>,
 ) -> Result<()> {
     // === RFB Handshake ===
 
@@ -366,74 +412,75 @@ pub async fn handle_client(
 
     // === Message loop ===
 
-    let (reader, writer) = stream.into_split();
-    let mut writer = BufWriter::with_capacity(65536, writer);
+    let (reader, mut writer) = stream.into_split();
     let (update_req_tx, mut update_req_rx) = mpsc::channel::<bool>(4);
     let (pf_tx, pf_rx) = watch::channel(ClientPixelFormat::server_default());
+    let (zrle_tx, zrle_rx) = watch::channel(false);
 
-    let reader_handle = tokio::spawn(async move {
-        let r = read_client_messages(reader, update_req_tx, input_tx, pf_tx).await;
+    let mut reader_handle = tokio::spawn(async move {
+        let r = read_client_messages(reader, update_req_tx, input_tx, pf_tx, zrle_tx).await;
         if let Err(e) = &r {
             tracing::debug!("Client reader ended: {e}");
         }
         r
     });
 
-    let stride = width as usize * 4;
-
-    // Reusable buffer for pixel format conversion
-    let mut convert_buf = Vec::new();
+    // Writer: each client tracks its own prev-sent buffer for diffing
+    let mut prev_sent: Option<Arc<Vec<u8>>> = None;
+    let mut encoder = None; // Lazily allocated, retained until disconnect.
+    let w32 = width as u32;
+    let h32 = height as u32;
 
     let writer_loop = async {
         loop {
-            let incremental = match update_req_rx.recv().await {
+            let mut incremental = match update_req_rx.recv().await {
                 Some(v) => v,
                 None => return Ok::<(), anyhow::Error>(()),
             };
 
-            if incremental {
-                // Request a capture and wait for a new frame
-                let _ = capture_req_tx.send(());
+            if incremental || prev_sent.is_none() {
+                // Always wait for a fresh capture on the first request.
+                if prev_sent.is_none() {
+                    frame_rx.borrow_and_update();
+                }
+                // Wait for a new frame from the capture loop
                 if frame_rx.changed().await.is_err() {
                     return Ok(());
                 }
             }
 
             // Drain queued requests (coalesce)
-            while update_req_rx.try_recv().is_ok() {}
+            while let Ok(next) = update_req_rx.try_recv() {
+                incremental &= next; // A full refresh must not be lost.
+            }
 
             let frame = frame_rx.borrow_and_update().clone();
 
             let rects = if incremental {
-                // Drain accumulated dirty tiles set by the capture thread
-                let rects = dirty_tiles.drain_to_rects();
-                if rects.is_empty() {
-                    // Nothing changed — send empty FramebufferUpdate (0 rects)
-                    // to satisfy the client's request per RFB protocol
-                    writer.write_all(&[0, 0, 0, 0]).await.context("write empty fb")?;
-                    writer.flush().await.ok();
-                    continue;
-                }
-                rects
+                frame_diff::compute_dirty_rects(prev_sent.as_ref().map(|f| f.as_slice()), &frame, w32, h32)
             } else {
                 // Non-incremental: full frame
-                dirty_tiles.drain_to_rects(); // clear any stale bits
-                vec![frame_diff::DirtyRect {
+                vec![Rect {
                     x: 0,
                     y: 0,
                     width,
                     height,
+                    data: (*frame).clone(),
                 }]
             };
+
+            prev_sent = Some(frame.clone());
 
             // Get current client pixel format
             let pf = pf_rx.borrow().clone();
             let need_convert = !pf.matches_server_default();
+            let zrle_level = compression_level.filter(|_| *zrle_rx.borrow());
 
             // Build FramebufferUpdate
             let num_rects = rects.len() as u16;
             let mut hdr = [0u8; 4];
             hdr[0] = 0; // type
+                        // hdr[1] = 0; // padding (already zero)
             hdr[2..4].copy_from_slice(&num_rects.to_be_bytes());
             writer.write_all(&hdr).await.context("write fb header")?;
 
@@ -443,27 +490,30 @@ pub async fn handle_client(
                 rhdr[2..4].copy_from_slice(&rect.y.to_be_bytes());
                 rhdr[4..6].copy_from_slice(&rect.width.to_be_bytes());
                 rhdr[6..8].copy_from_slice(&rect.height.to_be_bytes());
-                rhdr[8..12].copy_from_slice(&0i32.to_be_bytes()); // Raw encoding
+                let encoding = if zrle_level.is_some() { zrle::ENCODING } else { 0 };
+                rhdr[8..12].copy_from_slice(&encoding.to_be_bytes());
                 writer.write_all(&rhdr).await.context("write rect header")?;
 
-                // Write tile data directly from frame buffer, row by row
-                for row in rect.y..rect.y + rect.height {
-                    let start = row as usize * stride + rect.x as usize * 4;
-                    let end = start + rect.width as usize * 4;
-                    let bgra_row = &frame[start..end];
-
-                    if need_convert {
-                        convert_row_into(bgra_row, &pf, &mut convert_buf);
-                        writer
-                            .write_all(&convert_buf)
-                            .await
-                            .context("write rect data")?;
-                    } else {
-                        writer
-                            .write_all(bgra_row)
-                            .await
-                            .context("write rect data")?;
-                    }
+                let converted;
+                let pixels = if need_convert {
+                    converted = convert_pixels(&rect.data, &pf);
+                    converted.as_slice()
+                } else {
+                    rect.data.as_slice()
+                };
+                if let Some(level) = zrle_level {
+                    let encoder = encoder.get_or_insert_with(|| zrle::Encoder::new(level));
+                    // Compression is CPU work; let the multithread runtime
+                    // schedule input/other connections while this runs.
+                    let compressed = tokio::task::block_in_place(|| encoder.encode(
+                        pixels, usize::from(rect.width), usize::from(rect.height),
+                        usize::from(pf.bpp / 8), pf.cpixel(),
+                    ))?;
+                    let len = u32::try_from(compressed.len()).context("ZRLE rectangle too large")?;
+                    writer.write_all(&len.to_be_bytes()).await.context("write ZRLE length")?;
+                    writer.write_all(&compressed).await.context("write ZRLE data")?;
+                } else {
+                    writer.write_all(pixels).await.context("write raw rect data")?;
                 }
             }
 
@@ -473,14 +523,11 @@ pub async fn handle_client(
 
     tokio::select! {
         r = writer_loop => {
-            r?;
+            reader_handle.abort();
+            r
         }
-        r = reader_handle => {
-            r??;
-        }
+        r = &mut reader_handle => r?,
     }
-
-    Ok(())
 }
 
 async fn read_client_messages(
@@ -488,6 +535,7 @@ async fn read_client_messages(
     update_req_tx: mpsc::Sender<bool>,
     input_tx: mpsc::Sender<InputEvent>,
     pf_tx: watch::Sender<ClientPixelFormat>,
+    zrle_tx: watch::Sender<bool>,
 ) -> Result<()> {
     loop {
         let mut msg_type = [0u8; 1];
@@ -505,6 +553,7 @@ async fn read_client_messages(
                     .await
                     .context("read SetPixelFormat")?;
                 let pf = ClientPixelFormat::from_bytes(&buf[3..19]);
+                if buf[6] == 0 || !pf.valid() { bail!("Unsupported client pixel format"); }
                 tracing::info!(
                     "Client SetPixelFormat: {}bpp {}, r_shift={} g_shift={} b_shift={}, \
                      r_max={} g_max={} b_max={}",
@@ -532,6 +581,8 @@ async fn read_client_messages(
                     .read_exact(&mut enc_buf)
                     .await
                     .context("read SetEncodings body")?;
+                let supports = enc_buf.chunks_exact(4).any(|e| e == zrle::ENCODING.to_be_bytes());
+                let _ = zrle_tx.send(supports);
             }
             // FramebufferUpdateRequest
             3 => {
@@ -583,5 +634,38 @@ async fn read_client_messages(
                 bail!("Unknown client message type: {other}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod pixel_format_tests {
+    use super::*;
+
+    #[test]
+    fn cpixel_layouts_and_validation() {
+        let mut pf = ClientPixelFormat::server_default();
+        assert!(pf.valid());
+        assert_eq!(pf.cpixel(), 0..3);
+        pf.big_endian = true;
+        assert_eq!(pf.cpixel(), 1..4);
+        pf.red_shift = 24;
+        pf.green_shift = 16;
+        pf.blue_shift = 8;
+        assert!(pf.valid());
+        assert_eq!(pf.cpixel(), 0..3);
+        pf.big_endian = false;
+        assert_eq!(pf.cpixel(), 1..4);
+        pf.bpp = 16;
+        pf.depth = 16;
+        pf.red_max = 31;
+        pf.green_max = 63;
+        pf.blue_max = 31;
+        pf.red_shift = 11;
+        pf.green_shift = 5;
+        pf.blue_shift = 0;
+        assert!(pf.valid());
+        assert_eq!(pf.cpixel(), 0..2);
+        pf.red_shift = 31;
+        assert!(!pf.valid());
     }
 }
